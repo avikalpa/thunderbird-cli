@@ -2,6 +2,8 @@
 
 The full operator manual for `tb`: install details, prerequisites, design, every workflow, configuration and troubleshooting. The [README](../README.md) is the short introduction.
 
+`tb` is for people who already trust Thunderbird or Betterbird as the source of truth, but need a sharper operator layer for search, audits, scripting, and coding agents. It reads the profile you already have, keeps a fast local cache, and can send mail headlessly through the identities already configured in the mail client.
+
 ## Install In 20 Seconds
 
 Recommended on Linux and macOS:
@@ -111,7 +113,7 @@ A mail tool that quietly answers from stale data is worse than one that fails, b
 - `--sync` that cannot reach a display **fails** instead of falling through to the old cache
 - a sync that changed nothing says so, instead of assuming it worked
 - empty results name the folders actually searched, so "no matches" is never confused with "wrong mailbox"
-- headless send prints the Message-ID and can confirm delivery from the server with `--verify`
+- headless send prints the Message-ID and can confirm the sent copy exists in the server's Sent mailbox with `--verify` (this shows the message left; it is not proof the recipient received it)
 - a reply that cannot carry its threading headers is refused rather than sent unthreaded
 - `tb doctor` tells you which `tb` binary a shell will actually run, and warns when copies disagree
 

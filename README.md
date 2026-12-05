@@ -8,7 +8,9 @@ into another tool, and sending a reply from a server with no screen is awkward e
 though the account is already set up. I wanted all of that from a terminal without
 moving my mail anywhere. `tb` reads the mail profile you already have, keeps its own fast
 search cache beside it, and can send through the accounts you already configured.
-Thunderbird stays in charge of your mail; `tb` never edits its files.
+Thunderbird stays in charge of your mail: normal search and reading do not rewrite the
+profile's mailbox, index or settings files. The exceptions are ones you ask for: a fetch
+runs the mail client to sync, and `tb mail index` writes an optional `.tb-index.json`.
 
 ## Try it
 
@@ -16,6 +18,7 @@ On Linux or macOS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avikalpa/thunderbird-cli/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"   # the installer puts tb here
 tb doctor
 ```
 
@@ -40,8 +43,10 @@ to open each one. When its output goes to another program it prints JSON instead
 - Searches and reads mail with no mail client running.
 - Fetches new mail by briefly running the mail client when you ask for fresh results.
 - Sends and replies without opening a window for Gmail, Outlook, Yahoo and ordinary
-  password-based accounts, and can confirm with the server that the message arrived.
-- Says so when it could not do something, instead of answering from stale mail.
+  password-based accounts, and can confirm that the sent copy is in the account's Sent
+  folder on the server. That shows the message left; it does not prove the recipient got it.
+- A sync you ask for (`--sync`) fails loudly when it cannot refresh, instead of answering
+  from stale mail. Searches without it may use the existing cache on purpose.
 
 ## Limits
 
