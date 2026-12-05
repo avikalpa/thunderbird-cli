@@ -58,8 +58,9 @@ to open each one. When its output goes to another program it prints JSON instead
 
 ## More
 
-- [docs/guide.md](docs/guide.md): the full manual, with every command, the storage and send
-  design, configuration, a systemd timer, coding-agent workflows and troubleshooting
+- [docs/](docs/README.md): the full manual, one page per job: installing, searching and
+  reading, sending, accounts and configuration, the storage and sync design, scripts and coding
+  agents, and troubleshooting
 - [PLAYBOOK.md](PLAYBOOK.md): short practice drills
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release
 - [tests/README.md](tests/README.md): running the test suite
