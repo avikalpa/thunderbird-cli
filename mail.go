@@ -1592,6 +1592,10 @@ func (a *App) composeWithOptions(profileName string, req composeRequest, openCom
 				"send without threading headers or use an identity that supports direct send (see tb features)", req.From)
 		}
 		if err := runIsolatedHeadlessSend(baseCmd, profile, composeArg); err != nil {
+			var unknown *unknownDeliveryError
+			if errors.As(err, &unknown) {
+				unknown.From, unknown.Subject = req.From, req.Subject
+			}
 			return err
 		}
 		return &unknownDeliveryError{From: req.From, Subject: req.Subject}
@@ -1613,10 +1617,17 @@ func (a *App) composeWithOptions(profileName string, req composeRequest, openCom
 	return nil
 }
 
-type unknownDeliveryError struct{ From, Subject string }
+type unknownDeliveryError struct {
+	From, Subject string
+	Cause         error
+}
 
 func (e *unknownDeliveryError) Error() string {
-	return fmt.Sprintf("submission unconfirmed; delivery unknown; check Sent before retrying (from %s, subject %q)", e.From, e.Subject)
+	msg := fmt.Sprintf("submission unconfirmed; delivery unknown; check Sent before retrying (from %s, subject %q)", e.From, e.Subject)
+	if e.Cause != nil {
+		msg += ": " + e.Cause.Error()
+	}
+	return msg
 }
 
 type sendJSONResult struct {
@@ -2227,10 +2238,10 @@ func runAutomatedComposeSend(baseCmd []string, clonedProfile, composeArg string)
 	}
 	closed, err := waitForComposeWindowGone(display, wid, 20*time.Second)
 	if err != nil {
-		return err
+		return &unknownDeliveryError{Cause: err}
 	}
 	if !closed {
-		return fmt.Errorf("compose window %s remained open after automated send attempt", wid)
+		return &unknownDeliveryError{Cause: fmt.Errorf("compose window %s remained open after automated send attempt", wid)}
 	}
 	time.Sleep(5 * time.Second)
 	return nil
@@ -2349,7 +2360,7 @@ func tryComposeSend(display, wid string) error {
 		time.Sleep(2 * time.Second)
 		found, err := xdotoolWindowExists(display, wid)
 		if err != nil {
-			return err
+			return &unknownDeliveryError{Cause: err}
 		}
 		if !found {
 			return nil

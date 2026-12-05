@@ -383,12 +383,13 @@ func sendPasswordMessage(account sendAccountConfig, req composeRequest) (sendRes
 	if err != nil {
 		return sendResult{}, err
 	}
+	var quitErr error
 	if err := smtpSendPassword(account, smtpUser, smtpPassword, rawMsg, recipients); err != nil {
 		var accepted *smtpAcceptedError
-		if errors.As(err, &accepted) {
-			return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w; Sent copy not filed", messageID, err)}
+		if !errors.As(err, &accepted) {
+			return sendResult{}, err
 		}
-		return sendResult{}, err
+		quitErr = err
 	}
 
 	// Past this point the mail IS out. Any later failure must report the
@@ -408,6 +409,9 @@ func sendPasswordMessage(account sendAccountConfig, req composeRequest) (sendRes
 		}
 	}
 	res.SentCopy = fmt.Sprintf("appended to %s", sentBox)
+	if quitErr != nil {
+		return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w", messageID, quitErr)}
+	}
 	return res, nil
 }
 
@@ -457,12 +461,17 @@ func loginStoreHostname(scheme, host string) string {
 	return fmt.Sprintf("%s://%s", strings.ToLower(strings.TrimSpace(scheme)), strings.ToLower(strings.TrimSpace(host)))
 }
 
+var oauthSendRefreshToken = oauthRefreshToken
+var oauthSendAccessToken = refreshAccessToken
+var oauthSendSMTP = smtpSendXOAUTH2
+var oauthSendAppend = appendSentMessage
+
 func sendOAuthMessage(account sendAccountConfig, req composeRequest) (sendResult, error) {
-	refreshToken, err := oauthRefreshToken(account)
+	refreshToken, err := oauthSendRefreshToken(account)
 	if err != nil {
 		return sendResult{}, err
 	}
-	accessToken, err := refreshAccessToken(account, refreshToken)
+	accessToken, err := oauthSendAccessToken(account, refreshToken)
 	if err != nil {
 		return sendResult{}, err
 	}
@@ -477,17 +486,19 @@ func sendOAuthMessage(account sendAccountConfig, req composeRequest) (sendResult
 		From:       account.Identity.Email,
 		Recipients: recipients,
 	}
-	if err := smtpSendXOAUTH2(account, accessToken, rawMsg, recipients); err != nil {
+	var quitErr error
+	if err := oauthSendSMTP(account, accessToken, rawMsg, recipients); err != nil {
 		var accepted *smtpAcceptedError
-		if errors.As(err, &accepted) {
-			return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w; Sent copy not filed", messageID, err)}
+		if !errors.As(err, &accepted) {
+			return sendResult{}, err
 		}
-		return sendResult{}, err
+		quitErr = err
 	}
+
 	// Past this point the mail IS out; report the Message-ID with any error.
 	sentBox := sentMailboxName(account.Identity.SentFolder)
 	if shouldAppendSentMessage(account) {
-		if err := appendSentMessage(account, accessToken, rawMsg); err != nil {
+		if err := oauthSendAppend(account, accessToken, rawMsg); err != nil {
 			return res, &postSendError{
 				Result: res,
 				Err:    fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err),
@@ -495,7 +506,10 @@ func sendOAuthMessage(account sendAccountConfig, req composeRequest) (sendResult
 		}
 		res.SentCopy = fmt.Sprintf("appended to %s", sentBox)
 	} else {
-		res.SentCopy = "stored server-side by the provider"
+		res.SentCopy = "Sent copy handled by the provider"
+	}
+	if quitErr != nil {
+		return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w; %s", messageID, quitErr, res.SentCopy)}
 	}
 	return res, nil
 }

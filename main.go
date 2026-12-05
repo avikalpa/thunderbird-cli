@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func main() {
+	signal.Ignore(syscall.SIGPIPE)
 	log.SetFlags(0)
 	loadDotenv()
 	if len(os.Args) < 2 {
