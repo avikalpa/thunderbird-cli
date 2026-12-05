@@ -6,7 +6,10 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
-- No user-visible changes yet.
+- Alias identities now use their account's incoming login and their SMTP
+  server's login when saving Sent copies. A failure after SMTP acceptance
+  exits with code 3 and includes the Message-ID; `--json` reports
+  `"delivered": true` so callers can distinguish it from a send failure.
 
 ## [3.5.0] - 2026-07-23
 

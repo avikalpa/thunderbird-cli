@@ -32,6 +32,7 @@ type replyRequest struct {
 	Verify    time.Duration
 	ReplyAll  bool
 	MessageID string
+	JSON      bool
 }
 
 // replyToThread finds the message being answered and builds the reply.
@@ -98,6 +99,9 @@ func (a *App) replyToThread(req replyRequest) error {
 	}
 
 	if !req.Send {
+		if req.JSON {
+			return emitJSON(map[string]any{"delivered": false, "dry_run": true, "from": compose.From, "to": compose.To, "subject": compose.Subject, "in_reply_to": compose.InReplyTo, "references": compose.References, "body": compose.Body})
+		}
 		fmt.Println("DRY RUN — nothing was sent. Re-run with --send to deliver.")
 		fmt.Println()
 		fmt.Printf("Replying to : %s\n", target.Subject)
@@ -121,8 +125,11 @@ func (a *App) replyToThread(req replyRequest) error {
 	if err != nil {
 		return err
 	}
-	reportSend(res)
-	return a.verifySend(profile, compose, res, req.Verify)
+	verifiedBox, err := a.verifySend(profile, compose, res, req.Verify)
+	if err != nil {
+		return err
+	}
+	return finishHeadlessSend(res, verifiedBox, req.JSON)
 }
 
 // resolveReplyTarget picks the message to answer: an explicit Message-ID, or

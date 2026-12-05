@@ -445,6 +445,13 @@ sent: ops@example.com -> support@example.org, audit@example.org
   sent copy:  appended to Sent Items
 ```
 
+For direct sends, exit code **3** means SMTP accepted the message, but a
+later step such as saving the Sent copy or `--verify` failed. The error
+includes the Message-ID: check it with `tb mail sentcheck` before taking any
+further action. `tb mail compose --send --open=false --json` and `tb reply
+--send --json` report `"delivered": true` and `"message_id"` in this case.
+Other failures do not establish whether the server accepted the message.
+
 ### Reply Into An Existing Thread
 
 Support desks key off `In-Reply-To`/`References`. A reply without them usually opens a *new* ticket instead of appending to the open one.

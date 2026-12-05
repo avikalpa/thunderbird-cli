@@ -26,6 +26,27 @@ import (
 
 var errDirectSendUnsupported = errors.New("direct headless send unsupported for this account")
 
+var decryptLoginSecret = decryptNSSSecret
+
+const exitCodePostSendFailed = 3
+
+// postSendError marks a failure that happened after SMTP accepted the message
+// (for example, reading the IMAP credential for Sent append, appending to Sent,
+// or polling --verify). Callers use it to report delivery with a distinct exit
+// code and JSON delivered=true so automation never re-sends a delivered message.
+type postSendError struct {
+	Result sendResult
+	Err    error
+}
+
+func (e *postSendError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *postSendError) Unwrap() error {
+	return e.Err
+}
+
 const (
 	googleOAuthIssuer    = "accounts.google.com"
 	yahooOAuthIssuer     = "login.yahoo.com"
@@ -217,12 +238,6 @@ func resolveSendAccount(profile Profile, from string) (sendAccountConfig, error)
 	if outgoing.Hostname == "" {
 		return sendAccountConfig{}, fmt.Errorf("smtp server %s has no hostname", outgoing.ID)
 	}
-	if incoming.Username == "" {
-		incoming.Username = identity.Email
-	}
-	if outgoing.Username == "" {
-		outgoing.Username = identity.Email
-	}
 	if incoming.Port == 0 {
 		incoming.Port = defaultPort(incoming.Hostname, true)
 	}
@@ -284,13 +299,29 @@ func buildServerConfig(prefs map[string]string, prefix, id string) serverConfig 
 		ID:         id,
 		Hostname:   strings.TrimSpace(prefs[fmt.Sprintf("%s.%s.hostname", prefix, id)]),
 		Port:       atoiDefault(prefs[fmt.Sprintf("%s.%s.port", prefix, id)], 0),
-		Username:   strings.TrimSpace(prefs[fmt.Sprintf("%s.%s.username", prefix, id)]),
+		Username:   serverPrefUsername(prefs, prefix, id),
 		AuthMethod: atoiDefault(prefs[fmt.Sprintf("%s.%s.authMethod", prefix, id)], 0),
 		TrySSL:     atoiDefault(prefs[fmt.Sprintf("%s.%s.try_ssl", prefix, id)], 0),
 		SocketType: atoiDefault(prefs[fmt.Sprintf("%s.%s.socketType", prefix, id)], 0),
 		Issuer:     strings.TrimSpace(prefs[fmt.Sprintf("%s.%s.oauth2.issuer", prefix, id)]),
 		Scope:      strings.TrimSpace(prefs[fmt.Sprintf("%s.%s.oauth2.scope", prefix, id)]),
 	}
+}
+
+// serverPrefUsername reads the server login name from prefs.js. Thunderbird
+// writes mail.server.<id>.userName (camelCase) for incoming servers and
+// mail.smtpserver.<id>.username (lowercase) for SMTP servers.
+func serverPrefUsername(prefs map[string]string, prefix, id string) string {
+	keys := []string{"username", "userName"}
+	if prefix == "mail.server" {
+		keys = []string{"userName", "username"}
+	}
+	for _, key := range keys {
+		if v := strings.TrimSpace(prefs[fmt.Sprintf("%s.%s.%s", prefix, id, key)]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func directSendProvider(account sendAccountConfig) string {
@@ -354,11 +385,17 @@ func sendPasswordMessage(account sendAccountConfig, req composeRequest) (sendRes
 	// Message-ID alongside the error so the caller never re-sends blind.
 	imapUser, imapPassword, err := loadStoredLoginCredential(account.Profile.AbsolutePath, "imap", account.Incoming.Hostname, account.Incoming.Username)
 	if err != nil {
-		return res, fmt.Errorf("message sent (Message-ID %s) but reading the IMAP credential failed: %w", messageID, err)
+		return res, &postSendError{
+			Result: res,
+			Err:    fmt.Errorf("message sent (Message-ID %s) but reading the IMAP credential failed: %w", messageID, err),
+		}
 	}
 	sentBox := sentMailboxName(account.Identity.SentFolder)
 	if err := appendSentMessagePassword(account, imapUser, imapPassword, rawMsg); err != nil {
-		return res, fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err)
+		return res, &postSendError{
+			Result: res,
+			Err:    fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err),
+		}
 	}
 	res.SentCopy = fmt.Sprintf("appended to %s", sentBox)
 	return res, nil
@@ -382,11 +419,11 @@ func loadStoredLoginCredential(profilePath, scheme, host, wantUsername string) (
 		if !strings.EqualFold(strings.TrimSpace(login.Hostname), wantHost) {
 			continue
 		}
-		username, err := decryptNSSSecret(profilePath, login.EncryptedUsername)
+		username, err := decryptLoginSecret(profilePath, login.EncryptedUsername)
 		if err != nil {
 			return "", "", fmt.Errorf("decrypt stored %s username for %s: %w", scheme, host, err)
 		}
-		password, err := decryptNSSSecret(profilePath, login.EncryptedPassword)
+		password, err := decryptLoginSecret(profilePath, login.EncryptedPassword)
 		if err != nil {
 			return "", "", fmt.Errorf("decrypt stored %s password for %s: %w", scheme, host, err)
 		}
@@ -438,7 +475,10 @@ func sendOAuthMessage(account sendAccountConfig, req composeRequest) (sendResult
 	sentBox := sentMailboxName(account.Identity.SentFolder)
 	if shouldAppendSentMessage(account) {
 		if err := appendSentMessage(account, accessToken, rawMsg); err != nil {
-			return res, fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err)
+			return res, &postSendError{
+				Result: res,
+				Err:    fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err),
+			}
 		}
 		res.SentCopy = fmt.Sprintf("appended to %s", sentBox)
 	} else {

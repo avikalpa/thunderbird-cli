@@ -316,21 +316,23 @@ func mailMain(args []string) {
 		openComposer := cmd.Bool("open", true, "open Thunderbird compose window")
 		sendNow := cmd.Bool("send", false, "auto-send headlessly via an isolated Betterbird/Thunderbird profile clone")
 		verify := cmd.Duration("verify", 0, "after --send, poll the Sent mailbox this long to confirm the Message-ID landed (0 = skip)")
+		asJSON := cmd.Bool("json", false, "emit JSON output; exit 3 means sent but a post-send step failed")
 		cmd.Parse(args[1:])
+		jsonOut := wantJSON(*asJSON)
 		if *to == "" {
-			log.Fatalf("compose: --to is required")
+			exitSendCommand("compose", jsonOut, fmt.Errorf("--to is required"))
 		}
 		if !*openComposer && !*sendNow {
-			log.Fatalf("compose: nothing to do (set --open or --send)")
+			exitSendCommand("compose", jsonOut, fmt.Errorf("nothing to do (set --open or --send)"))
 		}
 		messageBody := *body
 		if *bodyFile != "" {
 			if *body != "" {
-				log.Fatalf("compose: use either --body or --body-file, not both")
+				exitSendCommand("compose", jsonOut, fmt.Errorf("use either --body or --body-file, not both"))
 			}
 			loaded, err := readBodyFile(*bodyFile)
 			if err != nil {
-				log.Fatalf("compose: %v", err)
+				exitSendCommand("compose", jsonOut, err)
 			}
 			messageBody = loaded
 		}
@@ -343,8 +345,8 @@ func mailMain(args []string) {
 			InReplyTo:  *inReplyTo,
 			References: *references,
 		}
-		if err := app.compose(*profileName, req, *openComposer, *sendNow, *verify); err != nil {
-			log.Fatalf("compose: %v", err)
+		if err := app.composeWithOptions(*profileName, req, *openComposer, *sendNow, *verify, jsonOut); err != nil {
+			exitSendCommand("compose", jsonOut, err)
 		}
 	case "q", "ask":
 		cmd := flag.NewFlagSet("q", flag.ExitOnError)
@@ -417,7 +419,9 @@ func mailMain(args []string) {
 		bodyFile := cmd.String("body-file", "", "read the reply body from this file ('-' reads stdin)")
 		send := cmd.Bool("send", false, "actually send; without this the reply is only printed")
 		verify := cmd.Duration("verify", 0, "after --send, poll the Sent mailbox this long to confirm delivery")
+		asJSON := cmd.Bool("json", false, "emit JSON output; exit 3 means sent but a post-send step failed")
 		cmd.Parse(args[1:])
+		jsonOut := wantJSON(*asJSON)
 		if err := app.replyToThread(replyRequest{
 			Query:     strings.Join(cmd.Args(), " "),
 			Profile:   *profileName,
@@ -428,8 +432,9 @@ func mailMain(args []string) {
 			BodyFile:  *bodyFile,
 			Send:      *send,
 			Verify:    *verify,
+			JSON:      jsonOut,
 		}); err != nil {
-			log.Fatalf("reply: %v", err)
+			exitSendCommand("reply", jsonOut, err)
 		}
 	case "credential", "credentials":
 		// The subcommand is read from the parsed positionals, not from
@@ -1542,6 +1547,10 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 }
 
 func (a *App) compose(profileName string, req composeRequest, openComposer, sendNow bool, verifyWait time.Duration) error {
+	return a.composeWithOptions(profileName, req, openComposer, sendNow, verifyWait, false)
+}
+
+func (a *App) composeWithOptions(profileName string, req composeRequest, openComposer, sendNow bool, verifyWait time.Duration, jsonOut bool) error {
 	baseCmd := findMailCommand()
 	var (
 		profile Profile
@@ -1560,8 +1569,14 @@ func (a *App) compose(profileName string, req composeRequest, openComposer, send
 	if !openComposer && sendNow {
 		res, err := a.sendHeadlessly(profile, req)
 		if err == nil {
-			reportSend(res)
-			return a.verifySend(profile, req, res, verifyWait)
+			verifiedBox, verifyErr := a.verifySend(profile, req, res, verifyWait)
+			if verifyErr != nil {
+				if !jsonOut {
+					reportSend(res)
+				}
+				return verifyErr
+			}
+			return finishHeadlessSend(res, verifiedBox, jsonOut)
 		}
 		if !errors.Is(err, errDirectSendUnsupported) {
 			// The send may still have gone out; sendHeadlessly reports the
@@ -1578,6 +1593,13 @@ func (a *App) compose(profileName string, req composeRequest, openComposer, send
 		}
 		if err := runIsolatedHeadlessSend(baseCmd, profile, composeArg); err != nil {
 			return err
+		}
+		if jsonOut {
+			return emitJSON(sendJSONResult{
+				Delivered: true,
+				Transport: "isolated-profile",
+				From:      req.From,
+			})
 		}
 		// No Message-ID is knowable here: the GUI composer minted it.
 		log.Printf("sent: via isolated profile clone (Message-ID unknown to tb); verify with: tb mail sentcheck --from %s --subject %q", req.From, req.Subject)
@@ -1599,6 +1621,64 @@ func (a *App) compose(profileName string, req composeRequest, openComposer, send
 	return nil
 }
 
+type sendJSONResult struct {
+	Delivered  bool     `json:"delivered"`
+	MessageID  string   `json:"message_id,omitempty"`
+	Transport  string   `json:"transport,omitempty"`
+	Server     string   `json:"server,omitempty"`
+	From       string   `json:"from,omitempty"`
+	Recipients []string `json:"recipients,omitempty"`
+	SentCopy   string   `json:"sent_copy,omitempty"`
+	VerifiedIn string   `json:"verified_in,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+func finishHeadlessSend(res sendResult, verifiedBox string, jsonOut bool) error {
+	if jsonOut {
+		return emitJSON(sendJSONResult{
+			Delivered:  true,
+			MessageID:  res.MessageID,
+			Transport:  res.Transport,
+			Server:     res.Server,
+			From:       res.From,
+			Recipients: res.Recipients,
+			SentCopy:   res.SentCopy,
+			VerifiedIn: verifiedBox,
+		})
+	}
+	reportSend(res)
+	if verifiedBox != "" {
+		log.Printf("  verified:   Message-ID present in %s", verifiedBox)
+	}
+	return nil
+}
+
+func exitSendCommand(cmdName string, jsonOut bool, err error) {
+	var postErr *postSendError
+	if errors.As(err, &postErr) {
+		if jsonOut {
+			_ = emitJSON(sendJSONResult{
+				Delivered:  true,
+				MessageID:  postErr.Result.MessageID,
+				Transport:  postErr.Result.Transport,
+				Server:     postErr.Result.Server,
+				From:       postErr.Result.From,
+				Recipients: postErr.Result.Recipients,
+				SentCopy:   postErr.Result.SentCopy,
+				Error:      postErr.Error(),
+			})
+		} else {
+			log.Printf("%s: %v", cmdName, err)
+		}
+		os.Exit(exitCodePostSendFailed)
+	}
+	if jsonOut {
+		_ = emitJSON(map[string]string{"error": err.Error()})
+		os.Exit(1)
+	}
+	log.Fatalf("%s: %v", cmdName, err)
+}
+
 // reportSend prints the proof that a send happened. Headless send used to
 // print nothing at all on success, so a caller checking a stale local Sent
 // folder could conclude "silent no-op" and re-send a message that had already
@@ -1614,22 +1694,27 @@ func reportSend(res sendResult) {
 
 // verifySend confirms the message from the server side rather than from the
 // local mbox cache, which lags and has already caused a duplicate send.
-func (a *App) verifySend(profile Profile, req composeRequest, res sendResult, wait time.Duration) error {
+func (a *App) verifySend(profile Profile, req composeRequest, res sendResult, wait time.Duration) (string, error) {
 	if wait <= 0 {
-		return nil
+		return "", nil
 	}
 	account, err := resolveSendAccount(profile, req.From)
 	if err != nil {
-		return fmt.Errorf("message sent (Message-ID %s) but verification could not resolve the account: %w", res.MessageID, err)
+		return "", &postSendError{
+			Result: res,
+			Err:    fmt.Errorf("message sent (Message-ID %s) but verification could not resolve the account: %w", res.MessageID, err),
+		}
 	}
 	check, err := pollSentMessages(account, "", res.MessageID, "", wait, 1)
 	if err != nil {
-		return fmt.Errorf("message sent (Message-ID %s) but not confirmed in the Sent mailbox within %s: %w; "+
-			"do NOT re-send — re-check with: tb mail sentcheck --from %s --message-id %s",
-			res.MessageID, wait, err, req.From, res.MessageID)
+		return "", &postSendError{
+			Result: res,
+			Err: fmt.Errorf("message sent (Message-ID %s) but not confirmed in the Sent mailbox within %s: %w; "+
+				"do NOT re-send — re-check with: tb mail sentcheck --from %s --message-id %s",
+				res.MessageID, wait, err, req.From, res.MessageID),
+		}
 	}
-	log.Printf("  verified:   Message-ID present in %s", check.Mailbox)
-	return nil
+	return check.Mailbox, nil
 }
 
 // readBodyFile loads a message body from disk, or from stdin when path is "-".
