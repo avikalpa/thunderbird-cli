@@ -65,6 +65,6 @@ describes a real case where following these steps found a reply that a keyword s
 ## See also
 
 - [Searching and reading mail](searching-and-reading.md)
-- [Sending, replying and checking delivery](sending.md), including exit codes a script should
+- [Sending, replying and checking sent mail](sending.md), including exit codes a script should
   check
 - [PLAYBOOK.md](../PLAYBOOK.md) for short practice drills

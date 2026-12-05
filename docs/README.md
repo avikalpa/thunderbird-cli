@@ -10,7 +10,7 @@ the short introduction; start here once you want the detail.
   updates, building from source, prerequisites and what each platform supports. Read it first.
 - [Searching and reading mail](searching-and-reading.md): `tb q`, the short commands, finding a
   fresh reply, and reading whole threads. For everyday use.
-- [Sending, replying and checking delivery](sending.md): composing, sending without a window,
+- [Sending, replying and checking sent mail](sending.md): composing, sending without a window,
   replying in a thread, exit codes, `sentcheck`, `authcheck` and moving mail out of Junk.
 - [Profiles, accounts and configuration](accounts-and-configuration.md): how profiles are found,
   storing a password, what `tb` writes, and every environment variable.

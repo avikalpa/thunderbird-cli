@@ -94,4 +94,4 @@ tb search "invoice" --profile default
 
 - [Installing, updating and checking what a machine can do](installing.md)
 - [How tb stores and refreshes mail](storage-and-sync.md)
-- [Sending, replying and checking delivery](sending.md)
+- [Sending, replying and checking sent mail](sending.md)

@@ -90,5 +90,5 @@ set in the environment wins over the file.
 ## See also
 
 - [How tb stores and refreshes mail](storage-and-sync.md) for the cache backends and `--sync`
-- [Sending, replying and checking delivery](sending.md) for how identities are used to send
+- [Sending, replying and checking sent mail](sending.md) for how identities are used to send
 - [Installing](installing.md) for the NSS libraries credential storage needs

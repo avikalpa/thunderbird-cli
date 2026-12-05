@@ -1,4 +1,4 @@
-# Sending, replying and checking delivery
+# Sending, replying and checking sent mail
 
 This page covers sending mail with `tb`: opening a compose window for review, sending without
 any window through an identity already set up in your mail client, replying inside an existing
@@ -172,6 +172,10 @@ outside its thread.
 before it returns. Checking the server matters because the local copy of the Sent folder lags
 behind. A stale local folder is not evidence that a send failed, and re-sending on the strength
 of a local read has caused duplicate mail before.
+
+This check confirms that your mail server holds a copy in Sent. It does not prove that the
+recipient's server accepted the message; `authcheck` below shows how a receiving provider
+judged a message that did arrive.
 
 To check a send after the fact, ask the server:
 
