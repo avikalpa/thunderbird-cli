@@ -27,8 +27,14 @@ import (
 var errDirectSendUnsupported = errors.New("direct headless send unsupported for this account")
 
 var decryptLoginSecret = decryptNSSSecret
+var appendPasswordSentCopy = appendSentMessagePassword
 
 const exitCodePostSendFailed = 3
+
+type smtpAcceptedError struct{ err error }
+
+func (e *smtpAcceptedError) Error() string { return e.err.Error() }
+func (e *smtpAcceptedError) Unwrap() error { return e.err }
 
 // postSendError marks a failure that happened after SMTP accepted the message
 // (for example, reading the IMAP credential for Sent append, appending to Sent,
@@ -378,6 +384,10 @@ func sendPasswordMessage(account sendAccountConfig, req composeRequest) (sendRes
 		return sendResult{}, err
 	}
 	if err := smtpSendPassword(account, smtpUser, smtpPassword, rawMsg, recipients); err != nil {
+		var accepted *smtpAcceptedError
+		if errors.As(err, &accepted) {
+			return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w; Sent copy not filed", messageID, err)}
+		}
 		return sendResult{}, err
 	}
 
@@ -391,7 +401,7 @@ func sendPasswordMessage(account sendAccountConfig, req composeRequest) (sendRes
 		}
 	}
 	sentBox := sentMailboxName(account.Identity.SentFolder)
-	if err := appendSentMessagePassword(account, imapUser, imapPassword, rawMsg); err != nil {
+	if err := appendPasswordSentCopy(account, imapUser, imapPassword, rawMsg); err != nil {
 		return res, &postSendError{
 			Result: res,
 			Err:    fmt.Errorf("message sent (Message-ID %s) but failed to append to %q: %w", messageID, sentBox, err),
@@ -408,7 +418,10 @@ func loadStoredLoginCredential(profilePath, scheme, host, wantUsername string) (
 	}
 
 	wantHost := loginStoreHostname(scheme, host)
-	wantUser := strings.ToLower(strings.TrimSpace(wantUsername))
+	wantUser := wantUsername
+	if wantUser == "" {
+		return "", "", fmt.Errorf("no stored %s credential for %s: configured username is blank", scheme, host)
+	}
 	type candidate struct {
 		username string
 		password string
@@ -427,17 +440,13 @@ func loadStoredLoginCredential(profilePath, scheme, host, wantUsername string) (
 		if err != nil {
 			return "", "", fmt.Errorf("decrypt stored %s password for %s: %w", scheme, host, err)
 		}
-		username = strings.TrimSpace(username)
 		password = strings.TrimSpace(password)
 		hostMatches = append(hostMatches, candidate{username: username, password: password})
-		if wantUser == "" || strings.EqualFold(username, wantUser) {
+		if username == wantUser {
 			return username, password, nil
 		}
 	}
 
-	if len(hostMatches) == 1 {
-		return hostMatches[0].username, hostMatches[0].password, nil
-	}
 	if len(hostMatches) == 0 {
 		return "", "", fmt.Errorf("no stored %s credential for %s", scheme, host)
 	}
@@ -469,6 +478,10 @@ func sendOAuthMessage(account sendAccountConfig, req composeRequest) (sendResult
 		Recipients: recipients,
 	}
 	if err := smtpSendXOAUTH2(account, accessToken, rawMsg, recipients); err != nil {
+		var accepted *smtpAcceptedError
+		if errors.As(err, &accepted) {
+			return res, &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s), but %w; Sent copy not filed", messageID, err)}
+		}
 		return sendResult{}, err
 	}
 	// Past this point the mail IS out; report the Message-ID with any error.
@@ -752,14 +765,13 @@ func smtpSendXOAUTH2(account sendAccountConfig, accessToken string, rawMsg []byt
 		return fmt.Errorf("SMTP DATA: %w", err)
 	}
 	if _, err := wc.Write(rawMsg); err != nil {
-		_ = wc.Close()
 		return fmt.Errorf("SMTP write message: %w", err)
 	}
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("SMTP finalize message: %w", err)
 	}
 	if err := client.Quit(); err != nil {
-		return fmt.Errorf("SMTP quit: %w", err)
+		return &smtpAcceptedError{err: fmt.Errorf("SMTP quit: %w", err)}
 	}
 	return nil
 }
@@ -794,14 +806,13 @@ func smtpSendPassword(account sendAccountConfig, username, password string, rawM
 		return fmt.Errorf("SMTP DATA: %w", err)
 	}
 	if _, err := wc.Write(rawMsg); err != nil {
-		_ = wc.Close()
 		return fmt.Errorf("SMTP write message: %w", err)
 	}
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("SMTP finalize message: %w", err)
 	}
 	if err := client.Quit(); err != nil {
-		return fmt.Errorf("SMTP quit: %w", err)
+		return &smtpAcceptedError{err: fmt.Errorf("SMTP quit: %w", err)}
 	}
 	return nil
 }

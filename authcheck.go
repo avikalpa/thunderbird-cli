@@ -58,14 +58,14 @@ func (a *App) authcheck(profileName, from, to, readAs, subject, body string, wai
 
 	reader, err := resolveSendAccount(profile, readAs)
 	if err != nil {
-		return fmt.Errorf("authcheck reader account %s: %w", readAs, err)
+		return &postSendError{Result: sent, Err: fmt.Errorf("message sent (Message-ID %s) but authcheck reader account %s failed: %w", sent.MessageID, readAs, err)}
 	}
 	if len(mailboxes) == 0 {
 		mailboxes = defaultAuthcheckMailboxes(reader)
 	}
 	res, err := pollAuthHeaders(reader, subject, wait, mailboxes)
 	if err != nil {
-		return err
+		return &postSendError{Result: sent, Err: fmt.Errorf("message sent (Message-ID %s) but authcheck failed: %w", sent.MessageID, err)}
 	}
 	fmt.Printf("Mailbox: %s\n", res.Mailbox)
 	fmt.Print(res.Headers)

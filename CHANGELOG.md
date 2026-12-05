@@ -10,6 +10,8 @@ This file is the second product surface after the README. It should tell a serio
   server's login when saving Sent copies. A failure after SMTP acceptance
   exits with code 3 and includes the Message-ID; `--json` reports
   `"delivered": true` so callers can distinguish it from a send failure.
+  QUIT and result-output failures preserve that status. An unconfirmed GUI
+  submission exits 4 with `"delivered": "unknown"`.
 
 ## [3.5.0] - 2026-07-23
 

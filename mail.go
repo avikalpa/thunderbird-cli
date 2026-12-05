@@ -507,7 +507,7 @@ func mailMain(args []string) {
 			}
 		}
 		if err := app.authcheck(*profileName, *from, *to, *readAs, *subject, *body, *wait, boxes); err != nil {
-			log.Fatalf("authcheck: %v", err)
+			exitSendCommand("authcheck", false, err)
 		}
 	case "move":
 		cmd := flag.NewFlagSet("move", flag.ExitOnError)
@@ -1594,16 +1594,8 @@ func (a *App) composeWithOptions(profileName string, req composeRequest, openCom
 		if err := runIsolatedHeadlessSend(baseCmd, profile, composeArg); err != nil {
 			return err
 		}
-		if jsonOut {
-			return emitJSON(sendJSONResult{
-				Delivered: true,
-				Transport: "isolated-profile",
-				From:      req.From,
-			})
-		}
-		// No Message-ID is knowable here: the GUI composer minted it.
-		log.Printf("sent: via isolated profile clone (Message-ID unknown to tb); verify with: tb mail sentcheck --from %s --subject %q", req.From, req.Subject)
-		return nil
+		return &unknownDeliveryError{From: req.From, Subject: req.Subject}
+
 	}
 	args := []string{"-compose", composeArg}
 	if sendNow {
@@ -1621,6 +1613,12 @@ func (a *App) composeWithOptions(profileName string, req composeRequest, openCom
 	return nil
 }
 
+type unknownDeliveryError struct{ From, Subject string }
+
+func (e *unknownDeliveryError) Error() string {
+	return fmt.Sprintf("submission unconfirmed; delivery unknown; check Sent before retrying (from %s, subject %q)", e.From, e.Subject)
+}
+
 type sendJSONResult struct {
 	Delivered  bool     `json:"delivered"`
 	MessageID  string   `json:"message_id,omitempty"`
@@ -1635,7 +1633,7 @@ type sendJSONResult struct {
 
 func finishHeadlessSend(res sendResult, verifiedBox string, jsonOut bool) error {
 	if jsonOut {
-		return emitJSON(sendJSONResult{
+		err := emitJSON(sendJSONResult{
 			Delivered:  true,
 			MessageID:  res.MessageID,
 			Transport:  res.Transport,
@@ -1645,6 +1643,10 @@ func finishHeadlessSend(res sendResult, verifiedBox string, jsonOut bool) error 
 			SentCopy:   res.SentCopy,
 			VerifiedIn: verifiedBox,
 		})
+		if err != nil {
+			return &postSendError{Result: res, Err: fmt.Errorf("message sent (Message-ID %s) but writing result failed: %w", res.MessageID, err)}
+		}
+		return nil
 	}
 	reportSend(res)
 	if verifiedBox != "" {
@@ -1654,10 +1656,21 @@ func finishHeadlessSend(res sendResult, verifiedBox string, jsonOut bool) error 
 }
 
 func exitSendCommand(cmdName string, jsonOut bool, err error) {
+	var unknown *unknownDeliveryError
+	if errors.As(err, &unknown) {
+		if jsonOut {
+			if e := emitJSON(map[string]any{"delivered": "unknown", "transport": "isolated-profile", "error": err.Error()}); e != nil {
+				log.Printf("%s: %v; output: %v", cmdName, err, e)
+			}
+		} else {
+			log.Printf("%s: %v", cmdName, err)
+		}
+		os.Exit(4)
+	}
 	var postErr *postSendError
 	if errors.As(err, &postErr) {
 		if jsonOut {
-			_ = emitJSON(sendJSONResult{
+			writeErr := emitJSON(sendJSONResult{
 				Delivered:  true,
 				MessageID:  postErr.Result.MessageID,
 				Transport:  postErr.Result.Transport,
@@ -1667,6 +1680,9 @@ func exitSendCommand(cmdName string, jsonOut bool, err error) {
 				SentCopy:   postErr.Result.SentCopy,
 				Error:      postErr.Error(),
 			})
+			if writeErr != nil {
+				log.Printf("%s: message accepted (Message-ID %s); result output failed: %v; %v", cmdName, postErr.Result.MessageID, writeErr, err)
+			}
 		} else {
 			log.Printf("%s: %v", cmdName, err)
 		}

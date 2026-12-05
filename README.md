@@ -450,7 +450,11 @@ later step such as saving the Sent copy or `--verify` failed. The error
 includes the Message-ID: check it with `tb mail sentcheck` before taking any
 further action. `tb mail compose --send --open=false --json` and `tb reply
 --send --json` report `"delivered": true` and `"message_id"` in this case.
-Other failures do not establish whether the server accepted the message.
+If JSON output cannot be written after acceptance, exit 3 is retained and the
+Message-ID is printed on stderr. Exit code **4** means the GUI fallback closed
+its compose window but submission is unconfirmed: JSON reports
+`"delivered": "unknown"`. Check Sent before retrying. Other failures do not
+establish whether the server accepted the message.
 
 ### Reply Into An Existing Thread
 
