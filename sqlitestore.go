@@ -239,6 +239,9 @@ func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary
 	if q.sender != "" {
 		where = append(where, fmt.Sprintf("LOWER(m.sender) LIKE '%%' || LOWER(%s) || '%%'", add(q.sender)))
 	}
+	if q.messageID != "" {
+		where = append(where, fmt.Sprintf("m.message_id = %s", add(q.messageID)))
+	}
 	if q.folderLike != "" {
 		where = append(where, fmt.Sprintf("LOWER(m.folder) LIKE '%%' || LOWER(%s) || '%%'", add(q.folderLike)))
 	}

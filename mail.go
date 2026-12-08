@@ -3074,6 +3074,15 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		// across every account. Say so, or the first hit looks authoritative.
 		log.Printf("info: --folder %q matched %d folders: %s", folderLike, len(boxes), describeFolders(boxes, 6))
 	}
+	if messageID != "" && !thread {
+		boxes = indexedFolderFirst(profile, messageID, boxes)
+	}
+	// needle lets a Message-ID read skip the full MIME decode of every message
+	// that cannot be the one asked for; only a raw-byte hit is parsed.
+	var needle []byte
+	if messageID != "" && !thread {
+		needle = []byte(strings.Trim(strings.TrimSpace(messageID), "<>"))
+	}
 	queryLower := strings.ToLower(query)
 	count := 0
 	var skips skipTracker
@@ -3107,7 +3116,19 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 				skips.note("show", target.Name, err)
 				continue
 			}
-			summary, bodyText, err := parseMessageFull(msgReader, target.Name)
+			var src io.Reader = msgReader
+			if len(needle) > 0 {
+				raw, err := io.ReadAll(msgReader)
+				if err != nil {
+					skips.note("show", target.Name, err)
+					continue
+				}
+				if !bytes.Contains(raw, needle) {
+					continue
+				}
+				src = bytes.NewReader(raw)
+			}
+			summary, bodyText, err := parseMessageFull(src, target.Name)
 			if err != nil {
 				continue
 			}
@@ -3466,4 +3487,36 @@ func byteSize(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f%ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// indexedFolderFirst moves the folder the search index records for messageID
+// to the front of boxes, so a read by Message-ID usually opens one mailbox
+// instead of every mailbox in the profile. The order of the rest is kept, so
+// a stale or missing index entry still falls back to the full scan.
+func indexedFolderFirst(profile Profile, messageID string, boxes []Mailbox) []Mailbox {
+	store, err := openStore()
+	if err != nil {
+		return boxes
+	}
+	defer store.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	hits, err := store.Search(ctx, queryOptions{profile: profile.Name, messageID: strings.TrimSpace(messageID), limit: 1})
+	if err != nil || len(hits) == 0 {
+		return boxes
+	}
+	return preferFolder(boxes, hits[0].Folder)
+}
+
+// preferFolder returns boxes with the mailbox named folder first.
+func preferFolder(boxes []Mailbox, folder string) []Mailbox {
+	for i, b := range boxes {
+		if b.Name == folder {
+			out := make([]Mailbox, 0, len(boxes))
+			out = append(out, b)
+			out = append(out, boxes[:i]...)
+			return append(out, boxes[i+1:]...)
+		}
+	}
+	return boxes
 }

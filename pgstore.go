@@ -159,6 +159,9 @@ func (s *pgStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, er
 	if q.account != "" {
 		where = append(where, fmt.Sprintf("account = %s", arg(strings.ToLower(q.account))))
 	}
+	if q.messageID != "" {
+		where = append(where, fmt.Sprintf("message_id = %s", arg(q.messageID)))
+	}
 	if q.folderLike != "" {
 		where = append(where, fmt.Sprintf("folder ILIKE '%%' || %s || '%%'", arg(q.folderLike)))
 	}
@@ -221,6 +224,9 @@ type queryOptions struct {
 	till       time.Time
 	limit      int
 	profile    string
+	// messageID, when set, restricts results to one exact Message-ID. It is
+	// how a read finds the folder that holds a message without scanning them all.
+	messageID string
 }
 
 func (s *pgStore) CountMessages(ctx context.Context, profile string) (int64, error) {
