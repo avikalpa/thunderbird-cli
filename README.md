@@ -1,18 +1,24 @@
 # thunderbird-cli (`tb`)
 
-Search, read and send the email in your Thunderbird or Betterbird from the command line.
+Thunderbird is a fine place to keep ten years of email and a terrible place to search it from a
+script or an SSH session. `tb` gives the Thunderbird or Betterbird profile you already have a fast,
+scriptable command line:
 
-Thunderbird is a good mail client to click through, but a poor one to script. Finding one
-message across years of mail and several accounts is slow, you cannot pipe the result
-into another tool, and sending a reply from a server with no screen is awkward even
-though the account is already set up. I wanted all of that from a terminal without
-moving my mail anywhere. `tb` reads the mail profile you already have, keeps its own fast
-search cache beside it, and can send through the accounts you already configured.
-Thunderbird stays in charge of your mail: normal search and reading do not rewrite the
-profile's mailbox, index or settings files. The exceptions are ones you ask for: a fetch
-runs the mail client to sync, and `tb mail index` writes an optional `.tb-index.json`.
+```bash
+tb q "electricity bill"                      # every account and folder, ranked
+tb q --today --important
+tb read --message-id '<message-id-from-the-results>'
+tb q "invoice" | jq .                        # piped, it answers in JSON
+```
 
-## Try it
+Two things make it safe to hand to a script or a coding agent. It does not move your mail or
+rewrite the profile: normal search and reading leave the mailbox, index and settings files
+alone, and the only exceptions are the ones you ask for (a fetch runs the mail client to sync, and
+`tb mail index` writes an optional `.tb-index.json`). And it speaks JSON whenever its output goes
+to another program. It can also send and reply through the accounts you already configured, from
+a machine with no screen.
+
+## Start using it
 
 On Linux or macOS:
 
@@ -26,16 +32,7 @@ tb doctor
 Ubuntu, direct sending needs `sudo apt install libnss3 libnspr4`. To build from source
 you need Go 1.25 or newer: `go build -o bin/tb ./...`.
 
-Then ask it a question:
-
-```bash
-tb q "electricity bill"
-tb q --today --important
-tb read --message-id '<message-id-from-the-results>'
-```
-
-`tb q` searches every account and folder, ranks the results, and prints the exact command
-to open each one. When its output goes to another program it prints JSON instead of text.
+`tb q` prints, beside every result, the exact command that opens it.
 
 ## What works
 
@@ -48,7 +45,7 @@ to open each one. When its output goes to another program it prints JSON instead
 - A sync you ask for (`--sync`) fails loudly when it cannot refresh, instead of answering
   from stale mail. Searches without it may use the existing cache on purpose.
 
-## Limits
+## Sharp edges
 
 - It needs an existing profile with mail in it. It does not create accounts.
 - Sending without a window, and the delivery checks, are Linux only. On macOS and Windows
@@ -56,7 +53,7 @@ to open each one. When its output goes to another program it prints JSON instead
 - `tb update` does not work on Windows yet; download a new release archive instead.
 - Fetching fresh mail needs a desktop session, a running mail client to join, or `Xvfb`.
 
-## More
+## Where to go next
 
 - [docs/](docs/README.md): the full manual, one page per job: installing, searching and
   reading, sending, accounts and configuration, the storage and sync design, scripts and coding

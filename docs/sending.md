@@ -1,11 +1,6 @@
 # Sending, replying and checking sent mail
 
-This page covers sending mail with `tb`: opening a compose window for review, sending without
-any window through an identity already set up in your mail client, replying inside an existing
-thread, and confirming afterwards that the message left. It also covers `authcheck`, which tests
-how a receiving provider judges your mail, and moving a misfiled message out of Junk. After
-reading it you will be able to send from a machine with no screen and know, rather than hope,
-what happened.
+Sending from a machine with no screen is where most mail tools give up, even though the account is already configured in your mail client. `tb` sends through those identities without opening a window, replies inside an existing thread, and checks afterwards that the message left, so you know rather than hope. Below: compose-for-review, headless sending, replies, delivery checks, `authcheck` for how a receiving provider judges your mail, and moving a misfiled message out of Junk.
 
 ## How sending works
 

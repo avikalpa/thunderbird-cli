@@ -1,10 +1,6 @@
 # Searching and reading mail
 
-This page covers finding a message and reading it: the one-command search `tb q`, the shorter
-commands for listing folders and following a conversation, and the order of steps that finds a
-fresh reply most reliably. It is for anyone using `tb` day to day. After reading it you will be
-able to go from a half-remembered phrase to the full text of the right message in one or two
-commands.
+You half-remember a phrase from a message three years and four accounts ago. `tb q` takes the phrase, searches every account and folder, ranks the results and prints the exact command to open each one. Below: that search, the shorter commands for listing folders and following a conversation, and the order of steps that finds a fresh reply most reliably.
 
 ## Starting with `tb q`
 

@@ -1,8 +1,6 @@
 # Building and testing tb
 
-This page is for people changing `tb` itself. It covers building from a checkout, running the
-test suite, and installing your build so that every shell uses it. After reading it you can make
-a change and check it on your own machine.
+Changing `tb` itself takes three things: building from a checkout, running the test suite, and installing your build so every shell on the machine uses it rather than a stale release.
 
 ## Building a checkout
 

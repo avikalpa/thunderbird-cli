@@ -1,9 +1,6 @@
 # Using tb from scripts and coding agents
 
-This page is for people who drive `tb` from scripts or hand it to a coding agent such as Codex
-or Claude Code. It covers the output formats a program can rely on, example instructions that
-work well, and a short set of habits that keep an automated mail search from missing the answer.
-After reading it you can give an agent mail access that it uses carefully.
+Handing a coding agent such as Codex or Claude Code access to your real inbox is useful and slightly alarming. `tb` makes it boring: output formats a program can rely on, JSON whenever the output is piped, and no writes to the mailbox while searching or reading. Below: those formats, example instructions that work well, and the few habits that stop an automated search from missing the answer.
 
 ## Why tb suits automation
 

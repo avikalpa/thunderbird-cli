@@ -1,10 +1,6 @@
 # How tb stores and refreshes mail
 
-This page explains the split between your mail client and `tb`: who keeps the mail, what `tb`
-caches beside it, and how the cache and the profile are brought up to date. It is for anyone who
-wants search to stay fast, needs fresh results on a machine with no screen, or wants to choose
-the cache backend. After reading it you will know when a result is fresh, how to make it fresh,
-and how to keep it that way on a timer.
+Your mail client keeps the mail; `tb` keeps a fast search cache beside it and never takes over. The only question that matters is whether a result is fresh. Below: who keeps what, how the cache and the profile are brought up to date, how to get fresh results on a machine with no screen, how to keep them fresh on a timer, and how to choose the cache backend.
 
 ## Why tb sits beside your mail client
 
