@@ -1,6 +1,6 @@
 # Installing, updating and checking what a machine can do
 
-Getting `tb` onto a machine takes one command; knowing what that machine can actually do with it takes one more, `tb doctor`. Below: the install script, updates, building from source, prerequisites and what each platform supports, so you end up with one working `tb` on your `PATH` and a plain report of what it can and cannot do there.
+Getting `tb` onto a machine takes one command; knowing what that machine can actually do with it takes one more, `tb doctor`.
 
 ## What you need first
 

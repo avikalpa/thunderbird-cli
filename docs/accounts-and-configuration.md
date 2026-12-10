@@ -1,6 +1,6 @@
 # Profiles, accounts and configuration
 
-Most people need none of this on the first day: `tb` finds your mail profile and reuses the accounts and identities already configured there. Come here when it picks the wrong profile, when an account cannot send, or when you want the cache somewhere else. Below: how the profile is found, how accounts and identities are used, how to store a password it can send with, and every setting you can change through the environment.
+Most people need none of this on the first day: `tb` finds your mail profile and reuses the accounts and identities already configured there. Come here when it picks the wrong profile, when an account cannot send, or when you want the cache somewhere else.
 
 ## How tb finds your profile
 

@@ -1,6 +1,6 @@
 # Searching and reading mail
 
-You half-remember a phrase from a message three years and four accounts ago. `tb q` takes the phrase, searches every account and folder, ranks the results and prints the exact command to open each one. Below: that search, the shorter commands for listing folders and following a conversation, and the order of steps that finds a fresh reply most reliably.
+You half-remember a phrase from a message three years and four accounts ago. `tb q` takes the phrase, searches every account and folder, ranks the results and prints the exact command to open each one.
 
 ## Starting with `tb q`
 
