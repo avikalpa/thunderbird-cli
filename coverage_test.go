@@ -282,3 +282,128 @@ func TestQuerySyncFailureStillIngestsAndIsReported(t *testing.T) {
 		t.Fatalf("a match is still a match: %v", err)
 	}
 }
+
+// Review round: each of these was a way to get "verified" while mail on disk
+// was not in the answer.
+
+func TestCappedIngestIsNotRecordedAsComplete(t *testing.T) {
+	fx := newQueryFixture(t)
+	appendMessage(t, fx.inbox, datedMessage("newest", "Shop <news@shop.example>", "Newest", time.Now()))
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	store, err := openStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.app.ingestProfile(t.Context(), store, profile, ingestOptions{tailCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, _ := fx.query(t, queryRequest{Query: "fee waiver", NoRefresh: true})
+	if res.Count != 1 {
+		t.Fatalf("message outside the tail was never indexed: %+v (coverage %+v)", res, res.Coverage)
+	}
+}
+
+func TestColdCacheDirectScanIsNotVerified(t *testing.T) {
+	fx := newQueryFixture(t)
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, err := fx.query(t, queryRequest{Query: "nonexistent-term", NoRefresh: true})
+	if res.Outcome != outcomeUnverified || !errors.Is(err, errCoverageUnverified) {
+		t.Fatalf("a direct raw-byte scan must not vouch for an empty result: %q / %v", res.Outcome, err)
+	}
+}
+
+func TestAccountScopedEmptyResultChecksOtherAccounts(t *testing.T) {
+	fx := newQueryFixture(t)
+	// The same message in both accounts; the second account's copy is
+	// ingested last and owns the single index row.
+	msg := datedMessage("both", "Admissions <office@school.example>", "Crossposted notice", time.Now())
+	appendMessage(t, fx.inbox, msg)
+	appendMessage(t, fx.second, msg)
+	fx.ingest(t)
+	mailClientRunningFn = func(Profile) bool { return true }
+	for _, q := range []string{"crossposted", ""} {
+		req := queryRequest{Query: q, Account: "alias@example.test", NoRefresh: true}
+		if q == "" {
+			req.Since = time.Now().Add(-time.Hour)
+		}
+		res, err := fx.query(t, req)
+		if res.Count == 0 && (res.Outcome != outcomeUnverified || len(res.OtherAccounts) == 0 || !errors.Is(err, errCoverageUnverified)) {
+			t.Fatalf("query %q: empty account-scoped result claimed %q with other_accounts=%d", q, res.Outcome, len(res.OtherAccounts))
+		}
+	}
+}
+
+func TestAutoRefreshZeroNeverLaunchesTheClient(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	t.Setenv("TB_AUTO_REFRESH_MINUTES", "0")
+	calls := 0
+	querySyncFn = func(*App, Profile) error { calls++; return nil }
+	fx.query(t, queryRequest{Query: "fee"})
+	fx.query(t, queryRequest{Query: "fee"})
+	if calls != 0 {
+		t.Fatalf("TB_AUTO_REFRESH_MINUTES=0 launched the client %d times", calls)
+	}
+}
+
+func TestMessagesWithoutMessageIDAreAllIndexed(t *testing.T) {
+	fx := newQueryFixture(t)
+	noID := func(subject string) string {
+		return "From - Mon Dec  7 10:00:00 2026\r\nFrom: a@example.test\r\nSubject: " + subject +
+			"\r\nDate: Mon, 07 Dec 2026 10:00:00 +0000\r\n\r\nbody\r\n\r\n"
+	}
+	appendMessage(t, fx.inbox, noID("Alphaunique"))
+	appendMessage(t, fx.inbox, noID("Betaunique"))
+	fx.ingest(t)
+	for _, q := range []string{"alphaunique", "betaunique"} {
+		if res, _ := fx.query(t, queryRequest{Query: q, NoRefresh: true}); res.Count != 1 {
+			t.Fatalf("%s: message without Message-ID lost from the index", q)
+		}
+	}
+}
+
+func TestDottedFolderNamesAreSearched(t *testing.T) {
+	fx := newQueryFixture(t)
+	dotted := filepath.Join(filepath.Dir(fx.inbox), "Receipts.2026")
+	writeMbox(t, dotted, datedMessage("dotted", "Shop <billing@shop.example>", "Invoice zebracorn", time.Now()))
+	fx.ingest(t)
+	if res, _ := fx.query(t, queryRequest{Query: "zebracorn", NoRefresh: true}); res.Count != 1 {
+		t.Fatalf("folder with a dot in its name was never searched")
+	}
+}
+
+func TestNonASCIIAccountDirectoryPrefix(t *testing.T) {
+	fx := newQueryFixture(t)
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	prefs := strings.ReplaceAll(strings.TrimSpace(multiIdentityPrefs), "mail.example-1.test", "bücher.example")
+	if err := os.WriteFile(filepath.Join(profile.AbsolutePath, "prefs.js"), []byte(prefs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(profile.AbsolutePath, "ImapMail", "bücher.example")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeMbox(t, filepath.Join(dir, "INBOX"), datedMessage("umlaut", "A <a@example.test>", "Quixotic notice", time.Now()))
+	fx.ingest(t)
+	if res, _ := fx.query(t, queryRequest{Query: "quixotic", Account: "alias@example.test", NoRefresh: true}); res.Count != 1 {
+		t.Fatalf("non-ASCII account directory matched nothing")
+	}
+}
+
+func TestReplyIdentityPrefersTheAddressedAlias(t *testing.T) {
+	fx := newQueryFixture(t)
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	m := MailSummary{Account: "primary@example.test", Recipients: "Someone <alias@example.test>"}
+	if got := replyIdentity(profile, m, ""); got != "alias@example.test" {
+		t.Fatalf("reply to alias mail would go out from %q", got)
+	}
+	if got := replyIdentity(profile, m, "other-alias@example.test"); got != "other-alias@example.test" {
+		t.Fatalf("explicit --account identity ignored: %q", got)
+	}
+	m.Recipients = "list@lists.example, xalias@example.test"
+	if got := replyIdentity(profile, m, ""); got != "primary@example.test" {
+		t.Fatalf("substring of another address matched: %q", got)
+	}
+}

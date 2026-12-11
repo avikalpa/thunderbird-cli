@@ -61,6 +61,9 @@ var (
 	querySyncFn         = func(a *App, p Profile) error { return a.syncProfile(p) }
 )
 
+// folderSep joins a stored folder prefix to the folders beneath it.
+const folderSep = string(os.PathSeparator)
+
 // accountScope is an --account value resolved against prefs.js.
 type accountScope struct {
 	Requested string
@@ -113,7 +116,9 @@ func resolveAccountScope(profile Profile, email string) (accountScope, error) {
 		if rErr != nil {
 			rel = acc.Dir
 		}
-		scope.RelDirs = append(scope.RelDirs, filepath.ToSlash(filepath.Clean(rel)))
+		// Same form as the folder names the index stores (filepath.Rel, native
+		// separators), or the prefix filter matches nothing on Windows.
+		scope.RelDirs = append(scope.RelDirs, filepath.Clean(rel))
 	}
 	if len(scope.Dirs) == 0 {
 		sort.Strings(known)

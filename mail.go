@@ -1466,6 +1466,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			continue
 		}
 		decorateMessages(msgs, profile.Name, targetAccount)
+		synthesizeMissingMessageIDs(msgs)
 		if err := store.Upsert(ctx, msgs); err != nil {
 			return err
 		}
@@ -1473,6 +1474,11 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			if m.MessageID != "" {
 				keepIDs = append(keepIDs, m.MessageID)
 			}
+		}
+		// A capped read (--tail, --max-messages) did not see the whole folder;
+		// recording its fingerprint would make the folder look fully indexed.
+		if opts.maxMessages > 0 || opts.tailCount > 0 {
+			continue
 		}
 		if err := store.SetMeta(ctx, fpKey, fp); err != nil {
 			log.Printf("warn: save fingerprint %s: %v", b.Name, err)
@@ -2079,7 +2085,10 @@ func (a *App) listMailboxes(p Profile) ([]Mailbox, error) {
 			}
 			base := d.Name()
 			ext := filepath.Ext(base)
-			if ext != "" && ext != ".mbox" {
+			// Thunderbird folder files have no extension, but a folder can be
+			// NAMED with a dot ("Receipts.2026"). Skipping every dotted name
+			// hid those folders from every search; sniff them instead.
+			if ext != "" && ext != ".mbox" && !looksLikeMbox(path) {
 				return nil
 			}
 			if strings.HasSuffix(base, ".msf") || strings.HasSuffix(base, ".dat") || strings.HasSuffix(base, ".json") || strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".sqlite") {
@@ -3589,4 +3598,34 @@ func preferFolder(boxes []Mailbox, folder string) []Mailbox {
 		}
 	}
 	return boxes
+}
+
+// looksLikeMbox reports whether a file is an mbox folder: empty, or starting
+// with a "From " separator line.
+func looksLikeMbox(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".msf", ".dat", ".json", ".db", ".sqlite", ".html", ".js", ".txt", ".log", ".bak", ".tmp", ".lock", ".wal", ".shm":
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 5)
+	n, _ := io.ReadFull(f, head)
+	return n == 0 || string(head[:n]) == "From "
+}
+
+// synthesizeMissingMessageIDs gives a message without a Message-ID header a
+// stable stand-in. The index keys rows by Message-ID, so every such message
+// used to collapse into one row and all but the last became unfindable.
+func synthesizeMissingMessageIDs(msgs []MailSummary) {
+	for i := range msgs {
+		if strings.TrimSpace(msgs[i].MessageID) != "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(msgs[i].Folder + "\x00" + msgs[i].Date + "\x00" + msgs[i].From + "\x00" + msgs[i].Subject + "\x00" + msgs[i].Snippet))
+		msgs[i].MessageID = fmt.Sprintf("<tb-no-message-id-%x@localhost>", sum[:12])
+	}
 }

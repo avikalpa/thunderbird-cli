@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -165,7 +166,7 @@ func (s *pgStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, er
 	if len(q.folderPrefixes) > 0 {
 		var ors []string
 		for _, pfx := range q.folderPrefixes {
-			ors = append(ors, fmt.Sprintf("(folder = %s OR left(folder, %s) = %s)", arg(pfx), arg(len(pfx)+1), arg(pfx+"/")))
+			ors = append(ors, fmt.Sprintf("(folder = %s OR left(folder, %s) = %s)", arg(pfx), arg(utf8.RuneCountInString(pfx)+1), arg(pfx+folderSep)))
 		}
 		where = append(where, "("+strings.Join(ors, " OR ")+")")
 	}

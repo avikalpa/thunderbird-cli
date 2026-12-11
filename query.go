@@ -103,8 +103,11 @@ func (a *App) agentQuery(req queryRequest) error {
 		// its window on someone's desktop.
 		cov.ServerSync = "mail client running"
 		serverOK = true
-	case noRefresh:
+	case noRefresh || autoRefreshWindow() <= 0:
 		cov.ServerSync = "skipped (--no-refresh)"
+		if !noRefresh {
+			cov.ServerSync = "skipped (TB_AUTO_REFRESH_MINUTES=0)"
+		}
 		if age, ok := lastSyncAge(ctx, store, profile); ok && age <= autoRefreshWindow() {
 			cov.ServerSync += fmt.Sprintf("; last sync %s ago", age.Round(time.Minute))
 			serverOK = true
@@ -121,6 +124,9 @@ func (a *App) agentQuery(req queryRequest) error {
 			serverOK = true
 		}
 	}
+	if acctScope.Requested != "" && len(inScope) == 0 {
+		cov.Reasons = append(cov.Reasons, fmt.Sprintf("account %s resolved to no folders on disk", acctScope.Requested))
+	}
 	if !serverOK {
 		cov.Reasons = append(cov.Reasons, "the local mail store is not known to be in step with the server ("+cov.ServerSync+")")
 	}
@@ -131,11 +137,11 @@ func (a *App) agentQuery(req queryRequest) error {
 		// on the local side.
 		notes = append(notes, "cache empty; scanned mailbox files directly")
 		cov.Ingest = "none (cache empty; scanned mailbox files directly)"
-		cov.FoldersCurrent = len(inScope)
-		cov.State = coverageVerified
-		if !serverOK {
-			cov.State = coverageUnverified
-		}
+		// The direct scan narrows by a raw-byte shortlist, which misses
+		// encoded headers and bodies, and it only logs unreadable folders. It
+		// cannot vouch for an empty answer.
+		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
+		cov.State = coverageUnverified
 		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov)
 	}
 
@@ -208,7 +214,11 @@ func (a *App) agentQuery(req queryRequest) error {
 			return fmt.Errorf("browse by time: %w", sErr)
 		}
 		notes = append(notes, "no search terms: listing everything in the requested window")
-		return a.finishQuery(profile, req, hits, notes, cacheAge, "time-window", queryExtras{coverage: cov})
+		var other []MailSummary
+		if len(hits) == 0 {
+			other = checkOtherAccounts(ctx, store, base, "", since, till, &cov)
+		}
+		return a.finishQuery(profile, req, hits, notes, cacheAge, "time-window", queryExtras{coverage: cov, otherAccounts: other})
 	}
 
 	// Progressive widening. Each step is strictly more permissive than the
@@ -250,7 +260,7 @@ func (a *App) agentQuery(req queryRequest) error {
 	// so say what lies outside the window, but never AS the answer: a watcher
 	// asking "did it arrive since Tuesday" must not be handed last month's
 	// message as a match.
-	var outside []MailSummary
+	var outside, extraOther []MailSummary
 	if len(hits) == 0 && (!since.IsZero() || !till.IsZero()) {
 		o := base
 		o.ftsExpr, o.limit = ftsExpression(query, "AND", true), 3
@@ -260,13 +270,38 @@ func (a *App) agentQuery(req queryRequest) error {
 		}
 	}
 
-	return a.finishQuery(profile, req, hits, notes, cacheAge, used, queryExtras{coverage: cov, outside: outside})
+	if len(hits) == 0 {
+		extraOther = checkOtherAccounts(ctx, store, base, ftsExpression(query, "AND", true), since, till, &cov)
+	}
+
+	return a.finishQuery(profile, req, hits, notes, cacheAge, used, queryExtras{coverage: cov, outside: outside, otherAccounts: extraOther})
+}
+
+// checkOtherAccounts runs an empty account-scoped search again without the
+// account. The index holds one row per Message-ID, so a message delivered to
+// two accounts is filed under whichever copy was ingested last; an empty
+// account-scoped answer is only verified when no other account holds a match.
+func checkOtherAccounts(ctx context.Context, store messageStore, base queryOptions, ftsExpr string, since, till time.Time, cov *coverageJSON) []MailSummary {
+	if len(base.folderPrefixes) == 0 {
+		return nil
+	}
+	o := base
+	o.folderPrefixes = nil
+	o.ftsExpr, o.since, o.till, o.limit = ftsExpr, since, till, 5
+	found, err := store.Search(ctx, o)
+	if err != nil || len(found) == 0 {
+		return nil
+	}
+	cov.Reasons = append(cov.Reasons, fmt.Sprintf("%d match(es) are indexed under other accounts; tb keeps one copy per Message-ID, so this account may hold a copy too (see other_accounts)", len(found)))
+	cov.State = coverageUnverified
+	return found
 }
 
 // queryExtras is what a result carries besides its hits.
 type queryExtras struct {
-	coverage coverageJSON
-	outside  []MailSummary
+	coverage      coverageJSON
+	outside       []MailSummary
+	otherAccounts []MailSummary
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
@@ -422,6 +457,9 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		if len(extra.outside) > 0 {
 			res.OutsideWindow = toMessagesJSON(extra.outside)
 		}
+		if len(extra.otherAccounts) > 0 {
+			res.OtherAccounts = toMessagesJSON(extra.otherAccounts)
+		}
 		emitErr = emitJSON(res)
 	} else {
 		for _, n := range notes {
@@ -439,6 +477,10 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		default:
 			fmt.Printf("No matches for %q in profile %s (coverage verified: %d/%d folders indexed current, %s).\n", query, scope.Profile, cov.FoldersCurrent, cov.Folders, cov.ServerSync)
 			fmt.Println("Nothing was filtered out by folder: q searches every folder in scope, including Junk and Trash.")
+		}
+		if len(hits) == 0 && len(extra.otherAccounts) > 0 {
+			fmt.Println("\nMatching mail indexed under OTHER accounts (NOT results):")
+			_ = printSortedHits(extra.otherAccounts, 0, true)
 		}
 		if len(hits) == 0 && len(extra.outside) > 0 {
 			fmt.Println("\nOutside the requested date window (NOT results):")

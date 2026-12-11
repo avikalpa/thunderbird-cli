@@ -63,7 +63,7 @@ func (a *App) replyToThread(req replyRequest) error {
 	// participant. A support desk keys the requester off the From address.
 	from := strings.TrimSpace(req.From)
 	if from == "" {
-		from = strings.TrimSpace(target.Account)
+		from = replyIdentity(profile, target, req.Account)
 	}
 	if from == "" {
 		return fmt.Errorf("could not determine which identity received %q; pass --from", target.Subject)
@@ -222,4 +222,53 @@ func replyRecipient(m MailSummary) string {
 		return parsed.Address
 	}
 	return candidate
+}
+
+// replyIdentity picks which of the receiving account's addresses a reply goes
+// out from. The stored account label is the account's PRIMARY identity, so
+// using it as-is would answer mail sent to an alias from the primary address
+// and disclose it. Preference: the address the caller named with --account,
+// then the identity the message was actually addressed to, then the primary.
+func replyIdentity(profile Profile, target MailSummary, requested string) string {
+	label := strings.ToLower(strings.TrimSpace(target.Account))
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	accounts, err := loadAccountInfos(profile)
+	if err != nil {
+		return label
+	}
+	for _, acc := range accounts {
+		if acc.Label != label {
+			continue
+		}
+		for _, id := range acc.Identities {
+			if id == requested {
+				return id
+			}
+		}
+		rcpt := strings.ToLower(target.Recipients)
+		for _, id := range acc.Identities {
+			if containsAddress(rcpt, id) {
+				return id
+			}
+		}
+	}
+	return label
+}
+
+// containsAddress reports whether addr appears in list as a whole address, so
+// "y@example.org" does not match inside "ay@example.org".
+func containsAddress(list, addr string) bool {
+	for i := 0; ; {
+		j := strings.Index(list[i:], addr)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(addr)
+		before := start == 0 || strings.ContainsRune(" \t<,;:\"'(", rune(list[start-1]))
+		after := end == len(list) || strings.ContainsRune(" \t>,;\"')", rune(list[end]))
+		if before && after {
+			return true
+		}
+		i = start + 1
+	}
 }

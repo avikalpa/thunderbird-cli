@@ -60,6 +60,10 @@ type resultJSON struct {
 	// OutsideWindow holds matches that fall outside the requested date range.
 	// They are context, not results, and never counted.
 	OutsideWindow []messageJSON `json:"outside_window,omitempty"`
+	// OtherAccounts holds matches outside the requested account. The index
+	// keeps one row per Message-ID, so one of these may also sit in the
+	// requested account; their presence makes an empty result unverified.
+	OtherAccounts []messageJSON `json:"other_accounts,omitempty"`
 	Scope         scopeJSON     `json:"scope"`
 	Coverage      *coverageJSON `json:"coverage,omitempty"`
 	// Notes carry anything that changed the meaning of the result: a widened

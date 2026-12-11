@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -245,7 +246,7 @@ func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary
 	if len(q.folderPrefixes) > 0 {
 		var ors []string
 		for _, pfx := range q.folderPrefixes {
-			ors = append(ors, fmt.Sprintf("(m.folder = %s OR substr(m.folder, 1, %s) = %s)", add(pfx), add(len(pfx)+1), add(pfx+"/")))
+			ors = append(ors, fmt.Sprintf("(m.folder = %s OR substr(m.folder, 1, %s) = %s)", add(pfx), add(utf8.RuneCountInString(pfx)+1), add(pfx+folderSep)))
 		}
 		where = append(where, "("+strings.Join(ors, " OR ")+")")
 	}
