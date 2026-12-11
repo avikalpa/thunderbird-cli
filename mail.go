@@ -108,13 +108,16 @@ type ingestOptions struct {
 // makes append-only incremental ingest possible. Older v1 values ("mtime:size")
 // are treated as "unknown size" and simply force one full rescan.
 func folderFingerprint(modTime time.Time, size int64) string {
-	return fmt.Sprintf("v2|%d|%d", modTime.UnixNano(), size)
+	return fmt.Sprintf("v3|%d|%d", modTime.UnixNano(), size)
 }
 
 // fingerprintIngestedSize reports the size tb last ingested to, if known.
 func fingerprintIngestedSize(fingerprint string) (int64, bool) {
 	parts := strings.Split(fingerprint, "|")
-	if len(parts) != 3 || parts[0] != "v2" {
+	// v2 fingerprints predate capped-ingest and missing-Message-ID fixes, so a
+	// v2 folder may be only partly indexed. Treating them as unknown forces one
+	// full rescan per folder after an upgrade.
+	if len(parts) != 3 || parts[0] != "v3" {
 		return 0, false
 	}
 	size, err := strconv.ParseInt(parts[2], 10, 64)
@@ -1417,6 +1420,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 	}
 
 	var keepIDs []string
+	fullyScanned := map[string]bool{}
 	var skips skipTracker
 	var scannedBytes, totalBytes int64
 	for _, b := range boxes {
@@ -1466,7 +1470,6 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			continue
 		}
 		decorateMessages(msgs, profile.Name, targetAccount)
-		synthesizeMissingMessageIDs(msgs)
 		if err := store.Upsert(ctx, msgs); err != nil {
 			return err
 		}
@@ -1480,6 +1483,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		if opts.maxMessages > 0 || opts.tailCount > 0 {
 			continue
 		}
+		fullyScanned[fpKey] = true
 		if err := store.SetMeta(ctx, fpKey, fp); err != nil {
 			log.Printf("warn: save fingerprint %s: %v", b.Name, err)
 		}
@@ -1491,6 +1495,17 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 	if opts.prune && fullRescan {
 		if err := store.PruneMissing(ctx, profile.Name, keepIDs); err != nil {
 			return err
+		}
+		// Prune removed every row it did not just read. Any folder outside
+		// this run's scope, or read only partly, has lost rows while its
+		// fingerprint still says "indexed". Clear those fingerprints so the
+		// next query re-reads them instead of trusting a gutted index.
+		if all, err := store.GetMetaPrefix(ctx, fmt.Sprintf("fp|%s|", profile.Name)); err == nil {
+			for key, val := range all {
+				if val != "" && !fullyScanned[key] {
+					_ = store.SetMeta(ctx, key, "")
+				}
+			}
 		}
 	}
 	_ = store.SetMeta(ctx, fmt.Sprintf("last_scan.%s", profile.Name), time.Now().UTC().Format(time.RFC3339))
@@ -3297,7 +3312,7 @@ func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
 		Subject:    strings.TrimSpace(subject),
 		From:       strings.TrimSpace(from),
 		Date:       when,
-		MessageID:  msg.Header.Get("Message-Id"),
+		MessageID:  messageIDOrSynthetic(msg.Header, folderName),
 		Snippet:    snippet,
 		When:       whenTime,
 		Recipients: strings.TrimSpace(strings.TrimSuffix(to+", "+cc, ", ")),
@@ -3344,7 +3359,7 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		Subject:   strings.TrimSpace(subject),
 		From:      strings.TrimSpace(from),
 		Date:      when,
-		MessageID: msg.Header.Get("Message-Id"),
+		MessageID: messageIDOrSynthetic(msg.Header, folderName),
 		Snippet:   firstNonEmptyLine(bodyText),
 		When:      whenTime,
 	}, bodyText, nil
@@ -3617,15 +3632,23 @@ func looksLikeMbox(path string) bool {
 	return n == 0 || string(head[:n]) == "From "
 }
 
-// synthesizeMissingMessageIDs gives a message without a Message-ID header a
-// stable stand-in. The index keys rows by Message-ID, so every such message
-// used to collapse into one row and all but the last became unfindable.
-func synthesizeMissingMessageIDs(msgs []MailSummary) {
-	for i := range msgs {
-		if strings.TrimSpace(msgs[i].MessageID) != "" {
-			continue
-		}
-		sum := sha256.Sum256([]byte(msgs[i].Folder + "\x00" + msgs[i].Date + "\x00" + msgs[i].From + "\x00" + msgs[i].Subject + "\x00" + msgs[i].Snippet))
-		msgs[i].MessageID = fmt.Sprintf("<tb-no-message-id-%x@localhost>", sum[:12])
+// syntheticIDPrefix marks a Message-ID that tb made up for a message that
+// has none. It never goes into an outgoing header.
+const syntheticIDPrefix = "<tb-no-message-id-"
+
+// messageIDOrSynthetic returns the Message-ID header, or for a message without
+// one a stable stand-in derived from its raw headers and folder. The index keys
+// rows by Message-ID, so every such message used to collapse into one row and
+// all but the last became unfindable. It is computed here, in the parsers, so
+// that index, read, body hydration and reply all agree on the same value.
+func messageIDOrSynthetic(h mail.Header, folder string) string {
+	if id := strings.TrimSpace(h.Get("Message-Id")); id != "" {
+		return h.Get("Message-Id")
 	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{folder, h.Get("Date"), h.Get("From"), h.Get("To"), h.Get("Subject")}, "\x00")))
+	return fmt.Sprintf("%s%x@localhost>", syntheticIDPrefix, sum[:12])
+}
+
+func isSyntheticMessageID(id string) bool {
+	return strings.HasPrefix(strings.TrimSpace(id), syntheticIDPrefix)
 }

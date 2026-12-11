@@ -407,3 +407,69 @@ func TestReplyIdentityPrefersTheAddressedAlias(t *testing.T) {
 		t.Fatalf("substring of another address matched: %q", got)
 	}
 }
+
+// Editor verification round.
+
+func TestLegacyV2FingerprintForcesOneRescan(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	store, err := openStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an index written by an older build: a v2 fingerprint over a
+	// folder that the old build indexed only partly (row deleted here).
+	fi, _ := os.Stat(fx.inbox)
+	key := fingerprintKey(profile.Name, fx.inbox)
+	_ = store.SetMeta(t.Context(), key, fmt.Sprintf("v2|%d|%d", fi.ModTime().UnixNano(), fi.Size()))
+	if _, err := store.(*sqliteStore).db.Exec(`DELETE FROM tb_messages WHERE folder LIKE '%example-1.test%'`); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	mailClientRunningFn = func(Profile) bool { return true }
+	if res, _ := fx.query(t, queryRequest{Query: "fee waiver", NoRefresh: true}); res.Count != 1 {
+		t.Fatalf("v2-fingerprinted folder was trusted instead of rescanned: %+v", res.Coverage)
+	}
+}
+
+func TestScopedPruneInvalidatesFoldersItDidNotRead(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	store, err := openStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.app.ingestProfile(t.Context(), store, profile, ingestOptions{accountEmail: "second@example.test", prune: true}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, err := fx.query(t, queryRequest{Query: "fee waiver", NoRefresh: true})
+	if res.Count != 1 {
+		t.Fatalf("scoped prune left a gutted folder looking indexed: %q / %v / %+v", res.Outcome, err, res.Coverage)
+	}
+}
+
+func TestSyntheticMessageIDIsReadableEverywhere(t *testing.T) {
+	fx := newQueryFixture(t)
+	appendMessage(t, fx.inbox, "From - Mon Dec  7 10:00:00 2026\r\nFrom: a@example.test\r\nTo: alias@example.test\r\nSubject: Gammaunique\r\nDate: Mon, 07 Dec 2026 10:00:00 +0000\r\n\r\nthe gamma body\r\n\r\n")
+	fx.ingest(t)
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, err := fx.query(t, queryRequest{Query: "gammaunique", NoRefresh: true, WithBody: true})
+	if err != nil || res.Count != 1 {
+		t.Fatalf("query: %v %+v", err, res)
+	}
+	id := res.Messages[0].MessageID
+	if !isSyntheticMessageID(id) {
+		t.Fatalf("expected a synthetic id, got %q", id)
+	}
+	if !strings.Contains(res.Messages[0].Body, "gamma body") {
+		t.Fatalf("body hydration could not find the message by its synthetic id")
+	}
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	if _, err := fx.app.findByMessageID(profile, id); err != nil {
+		t.Fatalf("read by synthetic id: %v", err)
+	}
+}

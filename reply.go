@@ -97,6 +97,11 @@ func (a *App) replyToThread(req replyRequest) error {
 		InReplyTo:  target.MessageID,
 		References: references,
 	}
+	if isSyntheticMessageID(target.MessageID) {
+		// The message has no Message-ID; tb's stand-in must never leave the
+		// machine as a threading header.
+		compose.InReplyTo, compose.References = "", strings.TrimSpace(target.References)
+	}
 
 	if !req.Send {
 		if req.JSON {
