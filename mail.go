@@ -3174,7 +3174,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	// needle lets a Message-ID read skip the full MIME decode of every message
 	// that cannot be the one asked for; only a raw-byte hit is parsed.
 	var needle []byte
-	if messageID != "" && !thread {
+	if messageID != "" && !thread && !isSyntheticMessageID(messageID) {
 		needle = []byte(strings.Trim(strings.TrimSpace(messageID), "<>"))
 	}
 	queryLower := strings.ToLower(query)
@@ -3312,7 +3312,7 @@ func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
 		Subject:    strings.TrimSpace(subject),
 		From:       strings.TrimSpace(from),
 		Date:       when,
-		MessageID:  messageIDOrSynthetic(msg.Header, folderName),
+		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
 		Snippet:    snippet,
 		When:       whenTime,
 		Recipients: strings.TrimSpace(strings.TrimSuffix(to+", "+cc, ", ")),
@@ -3359,7 +3359,7 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		Subject:   strings.TrimSpace(subject),
 		From:      strings.TrimSpace(from),
 		Date:      when,
-		MessageID: messageIDOrSynthetic(msg.Header, folderName),
+		MessageID: messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
 		Snippet:   firstNonEmptyLine(bodyText),
 		When:      whenTime,
 	}, bodyText, nil
@@ -3641,11 +3641,17 @@ const syntheticIDPrefix = "<tb-no-message-id-"
 // rows by Message-ID, so every such message used to collapse into one row and
 // all but the last became unfindable. It is computed here, in the parsers, so
 // that index, read, body hydration and reply all agree on the same value.
-func messageIDOrSynthetic(h mail.Header, folder string) string {
+func messageIDOrSynthetic(h mail.Header, folder string, body []byte) string {
 	if id := strings.TrimSpace(h.Get("Message-Id")); id != "" {
 		return h.Get("Message-Id")
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{folder, h.Get("Date"), h.Get("From"), h.Get("To"), h.Get("Subject")}, "\x00")))
+	// The body is part of the hash: repeated notices from one script can
+	// share every header, and must not collapse into one row.
+	hh := sha256.New()
+	hh.Write([]byte(strings.Join([]string{folder, h.Get("Date"), h.Get("From"), h.Get("To"), h.Get("Subject")}, "\x00")))
+	hh.Write([]byte{0})
+	hh.Write(body)
+	sum := hh.Sum(nil)
 	return fmt.Sprintf("%s%x@localhost>", syntheticIDPrefix, sum[:12])
 }
 

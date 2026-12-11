@@ -473,3 +473,64 @@ func TestSyntheticMessageIDIsReadableEverywhere(t *testing.T) {
 		t.Fatalf("read by synthetic id: %v", err)
 	}
 }
+
+// Second verification round.
+
+func TestNoIDMessagesWithIdenticalHeadersStayDistinct(t *testing.T) {
+	fx := newQueryFixture(t)
+	hdr := "From - Mon Dec  7 10:00:00 2026\r\nFrom: cron@example.test\r\nTo: alias@example.test\r\nSubject: Nightly job\r\nDate: Mon, 07 Dec 2026 10:00:00 +0000\r\n\r\n"
+	appendMessage(t, fx.inbox, hdr+"alphaword failed\r\n\r\n")
+	appendMessage(t, fx.inbox, hdr+"betaword ok\r\n\r\n")
+	fx.ingest(t)
+	mailClientRunningFn = func(Profile) bool { return true }
+	for _, q := range []string{"alphaword", "betaword"} {
+		if res, _ := fx.query(t, queryRequest{Query: q, NoRefresh: true}); res.Count != 1 {
+			t.Fatalf("%s: identical-header notice collapsed into its sibling (%q)", q, res.Outcome)
+		}
+	}
+}
+
+func TestReadBySyntheticIDScansFiles(t *testing.T) {
+	fx := newQueryFixture(t)
+	appendMessage(t, fx.inbox, "From - Mon Dec  7 10:00:00 2026\r\nFrom: a@example.test\r\nTo: alias@example.test\r\nSubject: Deltaunique\r\nDate: Mon, 07 Dec 2026 10:00:00 +0000\r\n\r\nthe delta body\r\n\r\n")
+	fx.ingest(t)
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, _ := fx.query(t, queryRequest{Query: "deltaunique", NoRefresh: true})
+	if res.Count != 1 {
+		t.Fatalf("not indexed: %+v", res)
+	}
+	id := res.Messages[0].MessageID
+	// A fresh empty index forces the read path through the mailbox files.
+	t.Setenv("TB_SQLITE_PATH", filepath.Join(t.TempDir(), "empty.db"))
+	out := captureStdout(t, func() {
+		if err := fx.app.showMail(fx.profile, "", "", id, "", 1, false); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+	})
+	if !strings.Contains(out, "delta body") {
+		t.Fatalf("read --message-id %s found nothing: %q", id, out)
+	}
+}
+
+func TestLegacyEmptyMessageIDRowsAreDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	t.Setenv("TB_SQLITE_PATH", path)
+	store, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO tb_messages (profile, message_id, folder) VALUES ('p', '', 'INBOX')`); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store, err = openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var n int
+	_ = store.db.QueryRow(`SELECT count(*) FROM tb_messages WHERE message_id = ''`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d empty-id rows survived", n)
+	}
+}

@@ -201,10 +201,10 @@ func (a *App) saveMessageAttachments(profileName, messageID, folderLike, query, 
 			if err != nil {
 				continue
 			}
-			if strings.TrimSpace(parsed.Header.Get("Message-Id")) != strings.TrimSpace(messageID) {
+			body, _ := io.ReadAll(io.LimitReader(parsed.Body, maxMessageBytes))
+			if strings.TrimSpace(messageIDOrSynthetic(parsed.Header, box.Name, body)) != strings.TrimSpace(messageID) {
 				continue
 			}
-			body, _ := io.ReadAll(io.LimitReader(parsed.Body, maxMessageBytes))
 			written, err := saveAttachments(parsed.Header, body, dir)
 			if err != nil {
 				return err

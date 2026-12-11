@@ -129,6 +129,12 @@ func (s *sqliteStore) migrateColumns(ctx context.Context) error {
 		have[name] = true
 	}
 	rows.Close()
+	// Older builds stored every message without a Message-ID under the empty
+	// key, one row overwriting the next. Current builds never produce an
+	// empty ID, so such a row is always a stale survivor.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM tb_messages WHERE message_id = ''`); err != nil {
+		return fmt.Errorf("drop empty message ids: %w", err)
+	}
 	for col, ddl := range map[string]string{
 		"recipients":  `ALTER TABLE tb_messages ADD COLUMN recipients TEXT`,
 		"list_id":     `ALTER TABLE tb_messages ADD COLUMN list_id TEXT`,

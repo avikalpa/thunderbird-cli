@@ -16,6 +16,9 @@ type recentHeader struct {
 }
 
 func (a *App) moveMail(profileName, accountEmail, sourceMailbox, destMailbox, subject, messageID string, limit int) error {
+	if isSyntheticMessageID(messageID) {
+		return fmt.Errorf("this message has no Message-ID header (tb showed a local stand-in), so the server cannot find it by ID; select it by --subject instead")
+	}
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
