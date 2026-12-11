@@ -360,7 +360,7 @@ func mailMain(args []string) {
 		asJSON := cmd.Bool("json", false, "force JSON output (the default when stdout is not a terminal)")
 		text := cmd.Bool("text", false, "force human-readable output")
 		includeAll := cmd.Bool("include-noise", false, "do not demote Trash/Junk copies")
-		noRefresh := cmd.Bool("no-refresh", false, "never sync/refresh; search the cache as-is")
+		noRefresh := cmd.Bool("no-refresh", false, "do not launch the mail client to sync; mail already on disk is still indexed before searching")
 		sender := cmd.String("from", "", "restrict to messages whose From contains this")
 		attach := cmd.Bool("attachments", false, "list each message's attachments")
 		withBody := cmd.Bool("body", false, "include message bodies, so no follow-up read is needed")
@@ -407,6 +407,11 @@ func mailMain(args []string) {
 			Thread:     *thread,
 			Important:  *important,
 		}); err != nil {
+			if errors.Is(err, errCoverageUnverified) {
+				// The result is already printed; the exit code is for scripts.
+				fmt.Fprintf(os.Stderr, "q: %v\n", err)
+				os.Exit(3)
+			}
 			log.Fatalf("q: %v", err)
 		}
 	case "reply":
@@ -708,7 +713,7 @@ func (a *App) recent(folder, profileName, accountEmail string, limit int, query 
 	if err != nil {
 		return fmt.Errorf("account index: %w", err)
 	}
-	boxes, err = filterMailboxes(boxes, folder, accountEmail, dirToAccount)
+	boxes, err = filterMailboxes(boxes, folder, a.canonicalAccount(profile, accountEmail), dirToAccount)
 	if err != nil {
 		return err
 	}
@@ -823,7 +828,7 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 	if err != nil {
 		return fmt.Errorf("account index: %w", err)
 	}
-	boxes, err = filterMailboxes(boxes, "", accountEmail, dirToAccount)
+	boxes, err = filterMailboxes(boxes, "", a.canonicalAccount(profile, accountEmail), dirToAccount)
 	if err != nil {
 		return err
 	}
@@ -921,21 +926,87 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 	return w.Flush()
 }
 
+// accountDirIndex maps each account's mail directory to ONE stable label: the
+// account's primary identity (the first one Thunderbird lists).
+//
+// The old version inverted the identity->dirs map, so an account carrying
+// several identities (an alias set beside the login address) got whichever
+// identity Go's map iteration happened to visit last. The label changed from
+// one ingest to the next, and an --account filter that matched on it returned
+// nothing for mail that was sitting in the index.
 func (a *App) accountDirIndex(profile Profile) (map[string]string, error) {
+	return loadAccountDirLabels(profile)
+}
+
+// loadAccountDirLabels is accountDirIndex without the receiver, for callers
+// that only hold a Profile.
+func loadAccountDirLabels(p Profile) (map[string]string, error) {
 	dirToAccount := map[string]string{}
-	idx, err := a.loadAccountDirIndex(profile)
+	accounts, err := loadAccountInfos(p)
 	if err != nil {
 		return dirToAccount, err
 	}
-	for acct, dirs := range idx {
-		for _, d := range dirs {
-			dirToAccount[d] = acct
+	for _, acc := range accounts {
+		if acc.Label != "" {
+			dirToAccount[acc.Dir] = acc.Label
 		}
 	}
 	return dirToAccount, nil
 }
 
+// accountInfo is one configured mail account as tb needs it: where its folders
+// live, the label results carry, and every address that may be used to name it.
+type accountInfo struct {
+	Dir        string
+	Label      string
+	Identities []string
+	UserName   string
+}
+
+func loadAccountInfos(p Profile) ([]accountInfo, error) {
+	prefs, err := parsePrefs(filepath.Join(p.AbsolutePath, "prefs.js"))
+	if err != nil {
+		return nil, err
+	}
+	var out []accountInfo
+	for _, acc := range splitCSV(prefs["mail.accountmanager.accounts"]) {
+		server := prefs[fmt.Sprintf("mail.account.%s.server", acc)]
+		dir := accountServerDir(p, prefs, server)
+		if dir == "" {
+			continue
+		}
+		info := accountInfo{Dir: dir, UserName: strings.ToLower(strings.TrimSpace(prefs[fmt.Sprintf("mail.server.%s.userName", server)]))}
+		for _, id := range splitCSV(prefs[fmt.Sprintf("mail.account.%s.identities", acc)]) {
+			email := strings.ToLower(strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.useremail", id)]))
+			if email != "" {
+				info.Identities = append(info.Identities, email)
+			}
+		}
+		info.Identities = uniqueStrings(info.Identities)
+		switch {
+		case len(info.Identities) > 0:
+			info.Label = info.Identities[0]
+		case strings.Contains(info.UserName, "@"):
+			info.Label = info.UserName
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+func accountServerDir(p Profile, prefs map[string]string, server string) string {
+	dir := prefs[fmt.Sprintf("mail.server.%s.directory", server)]
+	dirRel := prefs[fmt.Sprintf("mail.server.%s.directory-rel", server)]
+	if relPath := resolveProfileRelativeDir(p.AbsolutePath, dirRel); relPath != "" {
+		if dir == "" || !pathUsableForProfile(dir, p.AbsolutePath) {
+			dir = relPath
+		}
+	}
+	return dir
+}
+
 func filterMailboxes(boxes []Mailbox, folderLike, accountEmail string, dirToAccount map[string]string) ([]Mailbox, error) {
+	accountEmail = strings.ToLower(strings.TrimSpace(accountEmail))
 	if accountEmail != "" {
 		var scoped []Mailbox
 		for _, b := range boxes {
@@ -1194,14 +1265,18 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 		}
 	}
 
+	acctScope, err := resolveAccountScope(profile, accountEmail)
+	if err != nil {
+		return err
+	}
 	hits, err := store.Search(ctx, queryOptions{
-		query:      query,
-		account:    accountEmail,
-		folderLike: folderLike,
-		since:      since,
-		till:       till,
-		limit:      limit,
-		profile:    profile.Name,
+		query:          query,
+		folderPrefixes: acctScope.RelDirs,
+		folderLike:     folderLike,
+		since:          since,
+		till:           till,
+		limit:          limit,
+		profile:        profile.Name,
 	})
 	if err != nil {
 		log.Printf("warn: search store failed, scanning mailbox files directly: %v", err)
@@ -1210,11 +1285,11 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 	if len(hits) == 0 {
 		if !since.IsZero() || !till.IsZero() {
 			fallbackHits, fallbackErr := store.Search(ctx, queryOptions{
-				query:      query,
-				account:    accountEmail,
-				folderLike: folderLike,
-				limit:      3,
-				profile:    profile.Name,
+				query:          query,
+				folderPrefixes: acctScope.RelDirs,
+				folderLike:     folderLike,
+				limit:          3,
+				profile:        profile.Name,
 			})
 			if fallbackErr == nil && len(fallbackHits) > 0 {
 				fmt.Println("No matches in the requested date range.")
@@ -1263,7 +1338,7 @@ func (a *App) searchBoxes(profile Profile, folderLike, accountEmail string) ([]M
 	if err != nil {
 		return nil, nil, fmt.Errorf("account index: %w", err)
 	}
-	boxes, err = filterMailboxes(boxes, folderLike, accountEmail, dirToAccount)
+	boxes, err = filterMailboxes(boxes, folderLike, a.canonicalAccount(profile, accountEmail), dirToAccount)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1279,6 +1354,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		if err := a.syncProfile(profile); err != nil {
 			return fmt.Errorf("sync profile %s: %w (re-run without --sync to search the existing cache)", profile.Name, err)
 		}
+		recordSync(ctx, store, profile)
 	}
 
 	boxes, err := a.listMailboxes(profile)
@@ -1299,7 +1375,9 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		}
 	}
 
-	dirToAccount := map[string]string{}
+	// Labels always come from the account's primary identity, whatever address
+	// the caller scoped by, so one folder never ends up under two names.
+	dirToAccount, _ := loadAccountDirLabels(profile)
 	if accountEmail != "" {
 		idx, err := a.loadAccountDirIndex(profile)
 		if err != nil {
@@ -1309,13 +1387,10 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		if len(accountDirs) == 0 {
 			return fmt.Errorf("account %s not found in prefs.js", accountEmail)
 		}
-		for _, d := range accountDirs {
-			dirToAccount[d] = accountEmail
-		}
 		var scoped []Mailbox
 		for _, b := range boxes {
 			for _, d := range accountDirs {
-				if strings.HasPrefix(b.Path, d) {
+				if pathUnderDir(b.Path, d) {
 					scoped = append(scoped, b)
 					break
 				}
@@ -1324,15 +1399,6 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		boxes = scoped
 		if len(boxes) == 0 {
 			return fmt.Errorf("no folders for account %s", accountEmail)
-		}
-	} else {
-		// Build directory->account map for tagging.
-		if idx, err := a.loadAccountDirIndex(profile); err == nil {
-			for acct, dirs := range idx {
-				for _, d := range dirs {
-					dirToAccount[d] = acct
-				}
-			}
 		}
 	}
 
@@ -1368,10 +1434,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			continue
 		}
 
-		targetAccount := accountEmail
-		if targetAccount == "" {
-			targetAccount = accountForPath(b.Path, dirToAccount)
-		}
+		targetAccount := accountForPath(b.Path, dirToAccount)
 
 		// Resume from the previous end when the folder only grew. A 118MB
 		// INBOX that gained 23KB of new mail costs 23KB of parsing, not 118MB.
@@ -1543,7 +1606,16 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 	if err != nil {
 		return err
 	}
-	return a.syncProfileWithOptions(profile, opts)
+	if err := a.syncProfileWithOptions(profile, opts); err != nil {
+		return err
+	}
+	// Remember that the local store was brought in step with the server, so a
+	// later search can say so instead of guessing.
+	if store, err := openStore(); err == nil {
+		recordSync(context.Background(), store, profile)
+		store.Close()
+	}
+	return nil
 }
 
 func (a *App) compose(profileName string, req composeRequest, openComposer, sendNow bool, verifyWait time.Duration) error {
@@ -1906,35 +1978,23 @@ func (a *App) resolveProfile(name string) (Profile, error) {
 	return Profile{}, fmt.Errorf("profile %s not found", name)
 }
 
+// loadAccountDirIndex maps every address that names an account (each of its
+// identities, and its server login when that is an address) to the account's
+// mail directories. Any alias therefore scopes to the mailbox it is delivered
+// into, which is what a caller filtering by "my address" means.
 func (a *App) loadAccountDirIndex(p Profile) (map[string][]string, error) {
-	prefsPath := filepath.Join(p.AbsolutePath, "prefs.js")
-	prefs, err := parsePrefs(prefsPath)
+	accounts, err := loadAccountInfos(p)
 	if err != nil {
 		return nil, err
 	}
-	acctsStr := prefs["mail.accountmanager.accounts"]
-	accts := splitCSV(acctsStr)
 	emailDirs := map[string][]string{}
-	for _, acc := range accts {
-		server := prefs[fmt.Sprintf("mail.account.%s.server", acc)]
-		idents := splitCSV(prefs[fmt.Sprintf("mail.account.%s.identities", acc)])
-		dir := prefs[fmt.Sprintf("mail.server.%s.directory", server)]
-		dirRel := prefs[fmt.Sprintf("mail.server.%s.directory-rel", server)]
-		if relPath := resolveProfileRelativeDir(p.AbsolutePath, dirRel); relPath != "" {
-			if dir == "" || !pathUsableForProfile(dir, p.AbsolutePath) {
-				dir = relPath
-			}
+	for _, acc := range accounts {
+		names := append([]string{}, acc.Identities...)
+		if strings.Contains(acc.UserName, "@") {
+			names = append(names, acc.UserName)
 		}
-		if dir == "" {
-			continue
-		}
-		for _, id := range idents {
-			email := prefs[fmt.Sprintf("mail.identity.%s.useremail", id)]
-			if email == "" {
-				continue
-			}
-			email = strings.ToLower(email)
-			emailDirs[email] = append(emailDirs[email], dir)
+		for _, email := range uniqueStrings(names) {
+			emailDirs[email] = append(emailDirs[email], acc.Dir)
 		}
 	}
 	for k, dirs := range emailDirs {
@@ -2752,12 +2812,22 @@ func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[str
 }
 
 func accountForPath(path string, dirToAccount map[string]string) string {
+	// Longest matching directory wins, and a match must end on a path
+	// separator: ImapMail/mail.example must not claim ImapMail/mail.example-1.
+	// Map order is random, so first-match was also nondeterministic.
+	best, bestLen := "", -1
 	for dir, acct := range dirToAccount {
-		if strings.HasPrefix(path, dir) {
-			return acct
+		if pathUnderDir(path, dir) && len(dir) > bestLen {
+			best, bestLen = acct, len(dir)
 		}
 	}
-	return ""
+	return best
+}
+
+// pathUnderDir reports whether path is dir itself or lies inside it.
+func pathUnderDir(path, dir string) bool {
+	path, dir = filepath.Clean(path), filepath.Clean(dir)
+	return path == dir || strings.HasPrefix(path, dir+string(os.PathSeparator))
 }
 
 func findMailBinary() (string, error) {
@@ -3064,7 +3134,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	if err != nil {
 		return fmt.Errorf("account index: %w", err)
 	}
-	boxes, err = filterMailboxes(boxes, folderLike, accountEmail, dirToAccount)
+	boxes, err = filterMailboxes(boxes, folderLike, a.canonicalAccount(profile, accountEmail), dirToAccount)
 	if err != nil {
 		return err
 	}

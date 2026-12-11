@@ -49,10 +49,19 @@ type messageJSON struct {
 // able to tell "no such mail" from "searched the wrong place" without asking a
 // human, so the scope travels with the result.
 type resultJSON struct {
-	Query    string        `json:"query,omitempty"`
+	Query string `json:"query,omitempty"`
+	// Outcome is "match", "no_match" (nothing matched and coverage is
+	// verified), or "coverage_unverified" (nothing matched, and tb cannot
+	// vouch that it saw all the mail in scope). Automations must branch on
+	// this, never on count alone.
+	Outcome  string        `json:"outcome,omitempty"`
 	Count    int           `json:"count"`
 	Messages []messageJSON `json:"messages"`
-	Scope    scopeJSON     `json:"scope"`
+	// OutsideWindow holds matches that fall outside the requested date range.
+	// They are context, not results, and never counted.
+	OutsideWindow []messageJSON `json:"outside_window,omitempty"`
+	Scope         scopeJSON     `json:"scope"`
+	Coverage      *coverageJSON `json:"coverage,omitempty"`
 	// Notes carry anything that changed the meaning of the result: a widened
 	// search, a swapped profile, a stale cache.
 	Notes []string `json:"notes,omitempty"`

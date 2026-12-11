@@ -51,17 +51,26 @@ type queryRequest struct {
 }
 
 // agentQuery searches everything and widens until it finds something, saying
-// which strategy produced the answer.
+// which strategy produced the answer and what the search was able to cover.
 func (a *App) agentQuery(req queryRequest) error {
-	query, profileName, accountEmail := req.Query, req.Profile, req.Account
+	query, profileName := req.Query, req.Profile
 	limit, since, till := req.Limit, req.Since, req.Till
 	asJSON, noRefresh := req.JSON, req.NoRefresh
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
 	}
-	accountEmail = strings.ToLower(strings.TrimSpace(accountEmail))
+	// An --account that names no account is an error, not an empty result:
+	// "no folders matched your filter" and "no mail matched" must never look
+	// the same.
+	acctScope, err := resolveAccountScope(profile, req.Account)
+	if err != nil {
+		return err
+	}
 	var notes []string
+	if acctScope.Label != "" && acctScope.Label != acctScope.Requested {
+		notes = append(notes, fmt.Sprintf("%s is an identity of account %s; searched that account's folders", acctScope.Requested, acctScope.Label))
+	}
 
 	store, err := openStore()
 	if err != nil {
@@ -70,27 +79,120 @@ func (a *App) agentQuery(req queryRequest) error {
 	defer store.Close()
 	ctx := context.Background()
 
+	boxes, err := a.listMailboxes(profile)
+	if err != nil {
+		return err
+	}
+	inScope := boxesInScope(boxes, acctScope)
+	cov := coverageJSON{Folders: len(inScope)}
+
 	cacheAge := ""
+	cacheStale := true
 	if ts, mErr := store.GetMeta(ctx, fmt.Sprintf("last_scan.%s", profile.Name)); mErr == nil && ts != "" {
 		if last, pErr := time.Parse(time.RFC3339, ts); pErr == nil {
 			cacheAge = time.Since(last).Round(time.Minute).String()
-			// Refresh on staleness by default: an agent asking for mail almost
-			// always means "including what just arrived".
-			if !noRefresh && autoRefreshWindow() > 0 && time.Since(last) > autoRefreshWindow() {
-				if err := a.ingestProfile(ctx, store, profile, ingestOptions{syncFirst: true}); err != nil {
-					notes = append(notes, fmt.Sprintf("refresh failed, results may be stale: %v", err))
-				} else {
-					notes = append(notes, "refreshed the cache before searching")
-					cacheAge = "0s"
-				}
-			}
+			cacheStale = autoRefreshWindow() <= 0 || time.Since(last) > autoRefreshWindow()
 		}
+	}
+
+	// Server side: is the local mail store known to hold what the server has?
+	serverOK := false
+	switch {
+	case mailClientRunningFn(profile):
+		// The client fetches on its own. Launching it again would only raise
+		// its window on someone's desktop.
+		cov.ServerSync = "mail client running"
+		serverOK = true
+	case noRefresh:
+		cov.ServerSync = "skipped (--no-refresh)"
+		if age, ok := lastSyncAge(ctx, store, profile); ok && age <= autoRefreshWindow() {
+			cov.ServerSync += fmt.Sprintf("; last sync %s ago", age.Round(time.Minute))
+			serverOK = true
+		}
+	default:
+		if age, ok := lastSyncAge(ctx, store, profile); ok && age <= autoRefreshWindow() && !cacheStale {
+			cov.ServerSync = fmt.Sprintf("synced %s ago", age.Round(time.Minute))
+			serverOK = true
+		} else if sErr := querySyncFn(a, profile); sErr != nil {
+			cov.ServerSync = "failed: " + sErr.Error()
+		} else {
+			recordSync(ctx, store, profile)
+			cov.ServerSync = "synced"
+			serverOK = true
+		}
+	}
+	if !serverOK {
+		cov.Reasons = append(cov.Reasons, "the local mail store is not known to be in step with the server ("+cov.ServerSync+")")
 	}
 
 	count, _ := store.CountMessages(ctx, profile.Name)
 	if count == 0 {
+		// A direct scan reads every folder in scope, so its coverage is complete
+		// on the local side.
 		notes = append(notes, "cache empty; scanned mailbox files directly")
-		return a.queryDirect(profile, query, accountEmail, limit, since, till, asJSON, notes)
+		cov.Ingest = "none (cache empty; scanned mailbox files directly)"
+		cov.FoldersCurrent = len(inScope)
+		cov.State = coverageVerified
+		if !serverOK {
+			cov.State = coverageUnverified
+		}
+		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov)
+	}
+
+	// Local side: bring the index up to the mailbox files before trusting it.
+	// This is a metadata comparison, and unchanged folders cost one stat each,
+	// so it runs on every query, --no-refresh included: that flag stops tb from
+	// launching the mail client, never from reading mail already on disk.
+	// Skipping this is how a reply delivered on the 9th stayed invisible to a
+	// watcher until the 11th.
+	stale, fpErr := staleFolders(ctx, store, profile, inScope)
+	if fpErr != nil {
+		cov.Reasons = append(cov.Reasons, fmt.Sprintf("could not read index fingerprints: %v", fpErr))
+	}
+	switch {
+	case fpErr != nil:
+		cov.Ingest = "skipped (fingerprints unreadable)"
+	case len(stale) == 0:
+		cov.Ingest = "index already current"
+	default:
+		caught := len(stale)
+		var ingErr error
+		// Twice: mail that lands while the first pass runs leaves a folder
+		// changed again by the time it finishes.
+		for attempt := 0; attempt < 2 && len(stale) > 0; attempt++ {
+			ingErr = a.ingestProfile(ctx, store, profile, ingestOptions{accountEmail: acctScope.Requested})
+			if ingErr != nil {
+				break
+			}
+			stale, fpErr = staleFolders(ctx, store, profile, inScope)
+			if fpErr != nil {
+				break
+			}
+		}
+		if ingErr != nil {
+			cov.Ingest = fmt.Sprintf("failed: %v", ingErr)
+			cov.Reasons = append(cov.Reasons, "ingest failed: "+ingErr.Error())
+		} else {
+			cov.Ingest = fmt.Sprintf("caught up %d changed folder(s)", caught)
+			cacheAge = "0s"
+		}
+	}
+	if fpErr == nil {
+		cov.StaleFolders = stale
+		cov.FoldersCurrent = len(inScope) - len(stale)
+		if len(stale) > 0 {
+			cov.Reasons = append(cov.Reasons, fmt.Sprintf("%d folder(s) in scope are not fully indexed", len(stale)))
+		}
+	}
+	cov.State = coverageVerified
+	if len(cov.Reasons) > 0 {
+		cov.State = coverageUnverified
+	}
+
+	base := queryOptions{
+		folderPrefixes: acctScope.RelDirs,
+		sender:         req.Sender,
+		profile:        profile.Name,
 	}
 
 	// A window with no search terms is a legitimate question ("what arrived
@@ -99,24 +201,20 @@ func (a *App) agentQuery(req queryRequest) error {
 		if since.IsZero() && till.IsZero() {
 			return fmt.Errorf("give a query, a time window (--today, --since 7d), or both")
 		}
-		hits, sErr := store.Search(ctx, queryOptions{
-			account: accountEmail,
-			sender:  req.Sender,
-			since:   since,
-			till:    till,
-			limit:   0,
-			profile: profile.Name,
-		})
+		o := base
+		o.since, o.till = since, till
+		hits, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			return fmt.Errorf("browse by time: %w", sErr)
 		}
 		notes = append(notes, "no search terms: listing everything in the requested window")
-		return a.finishQuery(profile, req, hits, notes, cacheAge, "time-window")
+		return a.finishQuery(profile, req, hits, notes, cacheAge, "time-window", queryExtras{coverage: cov})
 	}
 
 	// Progressive widening. Each step is strictly more permissive than the
 	// last, and the one that produced the answer is reported so a caller can
-	// judge how literal the match was.
+	// judge how literal the match was. Widening never leaves the requested
+	// account or date window.
 	strategies := []queryStrategy{
 		{name: "exact", ftsExpr: ftsExpression(query, "AND", false)},
 		{name: "prefix", ftsExpr: ftsExpression(query, "AND", true),
@@ -131,18 +229,12 @@ func (a *App) agentQuery(req queryRequest) error {
 		if strings.TrimSpace(s.ftsExpr) == "" {
 			continue
 		}
-		found, sErr := store.Search(ctx, queryOptions{
-			ftsExpr: s.ftsExpr,
-			account: accountEmail,
-			sender:  req.Sender,
-			since:   since,
-			till:    till,
-			limit:   limit,
-			profile: profile.Name,
-		})
+		o := base
+		o.ftsExpr, o.since, o.till, o.limit = s.ftsExpr, since, till, limit
+		found, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			notes = append(notes, fmt.Sprintf("store search failed (%v); scanned mailbox files directly", sErr))
-			return a.queryDirect(profile, query, accountEmail, limit, since, till, asJSON, notes)
+			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov)
 		}
 		if len(found) > 0 {
 			hits = found
@@ -154,28 +246,32 @@ func (a *App) agentQuery(req queryRequest) error {
 		}
 	}
 
-	// Date filters are the most common reason a correct query returns nothing.
+	// Date filters are the most common reason a correct query returns nothing,
+	// so say what lies outside the window, but never AS the answer: a watcher
+	// asking "did it arrive since Tuesday" must not be handed last month's
+	// message as a match.
+	var outside []MailSummary
 	if len(hits) == 0 && (!since.IsZero() || !till.IsZero()) {
-		found, sErr := store.Search(ctx, queryOptions{
-			ftsExpr: ftsExpression(query, "AND", true),
-			account: accountEmail,
-			sender:  req.Sender,
-			limit:   limit,
-			profile: profile.Name,
-		})
-		if sErr == nil && len(found) > 0 {
-			hits = found
-			used = "ignored-date-filter"
-			notes = append(notes, "no match inside the requested date range; these are outside it")
+		o := base
+		o.ftsExpr, o.limit = ftsExpression(query, "AND", true), 3
+		if found, sErr := store.Search(ctx, o); sErr == nil && len(found) > 0 {
+			outside = found
+			notes = append(notes, fmt.Sprintf("no match inside the requested date range; %d match(es) outside it are listed under outside_window, not as results", len(found)))
 		}
 	}
 
-	return a.finishQuery(profile, req, hits, notes, cacheAge, used)
+	return a.finishQuery(profile, req, hits, notes, cacheAge, used, queryExtras{coverage: cov, outside: outside})
+}
+
+// queryExtras is what a result carries besides its hits.
+type queryExtras struct {
+	coverage coverageJSON
+	outside  []MailSummary
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
 // Shared so a time-window browse and a keyword search behave identically.
-func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary, notes []string, cacheAge, strategy string) error {
+func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary, notes []string, cacheAge, strategy string, extra queryExtras) error {
 	if !req.IncludeAll {
 		hits = demoteNoise(hits)
 	}
@@ -234,7 +330,7 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 	if !req.Till.IsZero() {
 		scope.Till = req.Till.Format("2006-01-02 15:04")
 	}
-	return emitQueryResult(req.Query, hits, scope, notes, req.JSON)
+	return emitQueryResult(req.Query, hits, scope, notes, req.JSON, extra)
 }
 
 // rankByImportance orders a window of mail so what a person needs to act on
@@ -265,11 +361,13 @@ func rankByImportance(hits []MailSummary, accounts map[string]bool) []MailSummar
 }
 
 // queryDirect is the cold-cache path: scan the mailbox files themselves.
-func (a *App) queryDirect(profile Profile, query, accountEmail string, limit int, since, till time.Time, asJSON bool, notes []string) error {
-	boxes, dirToAccount, err := a.searchBoxes(profile, "", accountEmail)
+func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON) error {
+	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
 	}
+	boxes = boxesInScope(boxes, acctScope)
+	dirToAccount, _ := a.accountDirIndex(profile)
 	hits, err := directSearchMailboxes(profile.Name, boxes, dirToAccount, query, limit, since, till, true)
 	if err != nil {
 		return err
@@ -281,10 +379,10 @@ func (a *App) queryDirect(profile Profile, query, accountEmail string, limit int
 	}
 	return emitQueryResult(query, hits, scopeJSON{
 		Profile:     profile.Name,
-		Account:     accountEmail,
+		Account:     acctScope.Requested,
 		Folders:     len(boxes),
 		FolderNames: folderNames(boxes, 8),
-	}, notes, asJSON)
+	}, notes, asJSON, queryExtras{coverage: cov})
 }
 
 // demoteNoise drops nothing but pushes trash/spam copies below real mail, so a
@@ -301,25 +399,59 @@ func demoteNoise(hits []MailSummary) []MailSummary {
 	return append(primary, noise...)
 }
 
-func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []string, asJSON bool) error {
+func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []string, asJSON bool, extra queryExtras) error {
+	cov := extra.coverage
+	outcome := outcomeMatch
+	if len(hits) == 0 {
+		outcome = outcomeNoMatch
+		if cov.State != coverageVerified {
+			outcome = outcomeUnverified
+		}
+	}
+	var emitErr error
 	if asJSON {
-		return emitJSON(resultJSON{
+		res := resultJSON{
 			Query:    query,
+			Outcome:  outcome,
 			Count:    len(hits),
 			Messages: toMessagesJSON(hits),
 			Scope:    scope,
+			Coverage: &cov,
 			Notes:    notes,
-		})
+		}
+		if len(extra.outside) > 0 {
+			res.OutsideWindow = toMessagesJSON(extra.outside)
+		}
+		emitErr = emitJSON(res)
+	} else {
+		for _, n := range notes {
+			log.Printf("info: %s", n)
+		}
+		switch {
+		case len(hits) > 0:
+			emitErr = printSortedHits(hits, 0, true)
+			if cov.State != coverageVerified {
+				fmt.Printf("\nWARNING: coverage unverified: %s. Other matching mail may exist.\n", strings.Join(cov.Reasons, "; "))
+			}
+		case outcome == outcomeUnverified:
+			fmt.Printf("NO MATCH, BUT COVERAGE IS UNVERIFIED for %q in profile %s: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
+			fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+		default:
+			fmt.Printf("No matches for %q in profile %s (coverage verified: %d/%d folders indexed current, %s).\n", query, scope.Profile, cov.FoldersCurrent, cov.Folders, cov.ServerSync)
+			fmt.Println("Nothing was filtered out by folder: q searches every folder in scope, including Junk and Trash.")
+		}
+		if len(hits) == 0 && len(extra.outside) > 0 {
+			fmt.Println("\nOutside the requested date window (NOT results):")
+			_ = printSortedHits(extra.outside, 0, true)
+		}
 	}
-	for _, n := range notes {
-		log.Printf("info: %s", n)
+	if emitErr != nil {
+		return emitErr
 	}
-	if len(hits) == 0 {
-		fmt.Printf("No matches for %q in profile %s.\n", query, scope.Profile)
-		fmt.Println("Nothing was filtered out by folder: q searches every folder, including Junk and Trash.")
-		return nil
+	if outcome == outcomeUnverified {
+		return errCoverageUnverified
 	}
-	return printSortedHits(hits, 0, true)
+	return nil
 }
 
 // stdoutIsTerminal reports whether stdout is a terminal. When it is not, the

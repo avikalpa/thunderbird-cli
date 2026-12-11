@@ -31,7 +31,7 @@ func (a *App) buildIndex(profileName, folderLike, accountEmail string, tailCount
 		var scoped []Mailbox
 		for _, b := range boxes {
 			for _, d := range dirs {
-				if strings.HasPrefix(b.Path, d) {
+				if pathUnderDir(b.Path, d) {
 					scoped = append(scoped, b)
 					break
 				}

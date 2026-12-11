@@ -1,0 +1,284 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// These tests pin one incident shape: a reply landed in a watched inbox, and a
+// watcher asking `tb q` for it got an empty answer that looked authoritative.
+// Three defects stacked up to produce that:
+//
+//  1. --no-refresh searched an index that had not looked at the inbox file for
+//     two days, and said nothing about it;
+//  2. an account carrying several identities got a random one of them as its
+//     stored label on every ingest, and --account matched on that label, so
+//     filtering by the alias the watcher knew matched nothing;
+//  3. a date-bounded query with no in-window hit returned out-of-window hits as
+//     if they were the answer.
+
+const multiIdentityPrefs = `
+user_pref("mail.accountmanager.accounts", "account1,account2");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1,id2,id3");
+user_pref("mail.server.server1.directory-rel", "[ProfD]ImapMail/mail.example-1.test");
+user_pref("mail.server.server1.userName", "primary@example.test");
+user_pref("mail.identity.id1.useremail", "primary@example.test");
+user_pref("mail.identity.id2.useremail", "alias@example.test");
+user_pref("mail.identity.id3.useremail", "other-alias@example.test");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.account.account2.identities", "id4");
+user_pref("mail.server.server2.directory-rel", "[ProfD]ImapMail/mail.example.test");
+user_pref("mail.identity.id4.useremail", "second@example.test");
+`
+
+func datedMessage(id, from, subject string, when time.Time) string {
+	return fmt.Sprintf("From - %s\r\n"+
+		"From: %s\r\n"+
+		"To: alias@example.test\r\n"+
+		"Subject: %s\r\n"+
+		"Message-ID: <%s@example.test>\r\n"+
+		"Date: %s\r\n"+
+		"\r\n"+
+		"body of %s\r\n\r\n", when.UTC().Format("Mon Jan _2 15:04:05 2006"), from, subject, id, when.UTC().Format(time.RFC1123Z), subject)
+}
+
+type queryFixture struct {
+	app     *App
+	profile string
+	inbox   string
+	second  string
+}
+
+func newQueryFixture(t *testing.T) queryFixture {
+	t.Helper()
+	t.Setenv("TB_SQLITE_PATH", filepath.Join(t.TempDir(), "index.db"))
+	t.Setenv("TB_AUTO_REFRESH_MINUTES", "10")
+
+	root := t.TempDir()
+	profilePath := filepath.Join(root, "watch-profile")
+	for _, d := range []string{"ImapMail/mail.example-1.test", "ImapMail/mail.example.test"} {
+		if err := os.MkdirAll(filepath.Join(profilePath, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ini := "[Profile0]\nName=watch-profile\nIsRelative=1\nPath=watch-profile\nDefault=1\n"
+	if err := os.WriteFile(filepath.Join(root, "profiles.ini"), []byte(ini), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilePath, "prefs.js"), []byte(strings.TrimSpace(multiIdentityPrefs)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fx := queryFixture{
+		app:     &App{Root: root},
+		profile: "watch-profile",
+		inbox:   filepath.Join(profilePath, "ImapMail", "mail.example-1.test", "INBOX"),
+		second:  filepath.Join(profilePath, "ImapMail", "mail.example.test", "INBOX"),
+	}
+	old := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	writeMbox(t, fx.inbox, datedMessage("old", "Admissions <office@school.example>", "Fee waiver request received", old))
+	writeMbox(t, fx.second, datedMessage("unrelated", "Shop <news@shop.example>", "Weekly deals", old))
+
+	// Never launch a real client, and pretend none is running.
+	origRunning, origSync := mailClientRunningFn, querySyncFn
+	mailClientRunningFn = func(Profile) bool { return false }
+	querySyncFn = func(*App, Profile) error { return nil }
+	t.Cleanup(func() { mailClientRunningFn, querySyncFn = origRunning, origSync })
+	return fx
+}
+
+func (fx queryFixture) ingest(t *testing.T) {
+	t.Helper()
+	profile, err := fx.app.resolveProfile(fx.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := fx.app.ingestProfile(t.Context(), store, profile, ingestOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (fx queryFixture) query(t *testing.T, req queryRequest) (resultJSON, error) {
+	t.Helper()
+	req.Profile = fx.profile
+	req.JSON = true
+	if req.Limit == 0 {
+		req.Limit = 10
+	}
+	var qErr error
+	out := captureStdout(t, func() { qErr = fx.app.agentQuery(req) })
+	var res resultJSON
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("decode %q: %v (query error %v)", out, err, qErr)
+	}
+	return res, qErr
+}
+
+func appendMessage(t *testing.T, path, msg string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(msg); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	// Make sure the mtime moves even on coarse-grained filesystems.
+	later := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(path, later, later)
+}
+
+// The reply arrives in the inbox file AFTER the last ingest. A --no-refresh
+// watch query must still find it.
+func TestQueryNoRefreshStillIndexesMailAlreadyOnDisk(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+
+	arrived := time.Date(2026, 12, 9, 18, 15, 0, 0, time.UTC)
+	appendMessage(t, fx.inbox, datedMessage("reply", "Admissions <office@school.example>", "RE: [SPAM:###] Fee waiver request", arrived))
+
+	res, _ := fx.query(t, queryRequest{
+		Query:     "",
+		Sender:    "school.example",
+		Since:     time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+		Till:      time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		NoRefresh: true,
+	})
+	if res.Count != 1 || !strings.Contains(res.Messages[0].MessageID, "reply@") {
+		t.Fatalf("watch query missed the reply already on disk: %+v", res)
+	}
+	if res.Outcome != outcomeMatch {
+		t.Fatalf("outcome = %q", res.Outcome)
+	}
+	if res.Coverage == nil || !strings.HasPrefix(res.Coverage.Ingest, "caught up") {
+		t.Fatalf("coverage should report the catch-up ingest: %+v", res.Coverage)
+	}
+}
+
+// Filtering by an alias identity must search the folders of the account that
+// alias belongs to, whatever label the index stored.
+func TestQueryAccountFilterResolvesAliasIdentity(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	for _, addr := range []string{"alias@example.test", "other-alias@example.test", "primary@example.test", "PRIMARY@example.test"} {
+		res, err := fx.query(t, queryRequest{Query: "fee waiver", Account: addr, NoRefresh: true})
+		if err != nil && !errors.Is(err, errCoverageUnverified) {
+			t.Fatalf("%s: %v", addr, err)
+		}
+		if res.Count != 1 {
+			t.Fatalf("--account %s: got %d results, want the 1 message in that account's inbox", addr, res.Count)
+		}
+		if res.Messages[0].Account != "primary@example.test" {
+			t.Fatalf("--account %s: label %q, want the account's primary identity", addr, res.Messages[0].Account)
+		}
+	}
+	// The other account must not leak in.
+	res, _ := fx.query(t, queryRequest{Query: "fee waiver", Account: "second@example.test", NoRefresh: true})
+	if res.Count != 0 {
+		t.Fatalf("second account returned another account's mail: %+v", res.Messages)
+	}
+}
+
+// An address that names no account is an error, never an empty result.
+func TestQueryUnknownAccountIsAnError(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	err := fx.app.agentQuery(queryRequest{Profile: fx.profile, Query: "fee", Account: "nobody@example.test", JSON: true, NoRefresh: true})
+	if err == nil || !strings.Contains(err.Error(), "no account") || !strings.Contains(err.Error(), "alias@example.test") {
+		t.Fatalf("want an error naming the real accounts and aliases, got %v", err)
+	}
+}
+
+// Labels must be the same on every ingest, not whichever identity map order
+// produced.
+func TestAccountLabelsAreDeterministic(t *testing.T) {
+	fx := newQueryFixture(t)
+	profile, _ := fx.app.resolveProfile(fx.profile)
+	for i := 0; i < 50; i++ {
+		labels, err := loadAccountDirLabels(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := accountForPath(fx.inbox, labels); got != "primary@example.test" {
+			t.Fatalf("iteration %d: label %q", i, got)
+		}
+		// mail.example.test must not claim mail.example-1.test or vice versa.
+		if got := accountForPath(fx.second, labels); got != "second@example.test" {
+			t.Fatalf("iteration %d: second label %q", i, got)
+		}
+	}
+}
+
+// Out-of-window matches are context, never results.
+func TestQueryDoesNotWidenTheDateWindowIntoResults(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	res, _ := fx.query(t, queryRequest{
+		Query:     "fee waiver",
+		Since:     time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC),
+		Till:      time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+		NoRefresh: true,
+	})
+	if res.Count != 0 || len(res.Messages) != 0 {
+		t.Fatalf("out-of-window message returned as a result: %+v", res.Messages)
+	}
+	if len(res.OutsideWindow) != 1 {
+		t.Fatalf("outside_window should carry the November message: %+v", res.OutsideWindow)
+	}
+}
+
+// With no running client, no recent sync and --no-refresh, an empty answer
+// must say it is unverified and exit non-zero; a verified empty answer must not.
+func TestQueryEmptyResultDistinguishesUnverifiedFromVerified(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+
+	res, err := fx.query(t, queryRequest{Query: "nonexistent-term", NoRefresh: true})
+	if res.Outcome != outcomeUnverified || !errors.Is(err, errCoverageUnverified) {
+		t.Fatalf("want coverage_unverified + errCoverageUnverified, got %q / %v", res.Outcome, err)
+	}
+	if res.Coverage == nil || len(res.Coverage.Reasons) == 0 {
+		t.Fatalf("unverified result must say why: %+v", res.Coverage)
+	}
+
+	mailClientRunningFn = func(Profile) bool { return true }
+	res, err = fx.query(t, queryRequest{Query: "nonexistent-term", NoRefresh: true})
+	if res.Outcome != outcomeNoMatch || err != nil {
+		t.Fatalf("with a live client and a current index: got %q / %v (%+v)", res.Outcome, err, res.Coverage)
+	}
+	if res.Coverage.FoldersCurrent != res.Coverage.Folders || res.Coverage.Folders != 2 {
+		t.Fatalf("coverage counts wrong: %+v", res.Coverage)
+	}
+}
+
+// A failed sync must not stop tb from indexing what is already on disk, and
+// must leave the result marked unverified.
+func TestQuerySyncFailureStillIngestsAndIsReported(t *testing.T) {
+	fx := newQueryFixture(t)
+	fx.ingest(t)
+	querySyncFn = func(*App, Profile) error { return errors.New("client never opened the profile") }
+
+	appendMessage(t, fx.inbox, datedMessage("late", "Admissions <office@school.example>", "Decision letter", time.Now()))
+	res, err := fx.query(t, queryRequest{Query: "decision letter"})
+	if res.Count != 1 {
+		t.Fatalf("mail on disk must be found even when sync fails: %+v", res)
+	}
+	if res.Coverage.State != coverageUnverified || !strings.HasPrefix(res.Coverage.ServerSync, "failed") {
+		t.Fatalf("sync failure must be visible: %+v", res.Coverage)
+	}
+	if err != nil {
+		t.Fatalf("a match is still a match: %v", err)
+	}
+}

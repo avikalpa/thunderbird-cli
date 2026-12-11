@@ -60,7 +60,7 @@ An empty result therefore tells you where `tb` looked, so "no matches" is never 
 | Option | Meaning |
 | --- | --- |
 | `--profile` | Profile name or path |
-| `--account`, `--ac` | Restrict to one account email |
+| `--account`, `--ac` | Restrict to one account. Any of its addresses works: the login, the primary identity or an alias identity. An address that names no account is an error listing the accounts that exist |
 | `--limit` | Maximum results (default 10) |
 | `--since`, `--till` | Date bounds, in the formats above |
 | `--today` | Shorthand for `--since today` |
@@ -71,8 +71,37 @@ An empty result therefore tells you where `tb` looked, so "no matches" is never 
 | `--body-chars` | Maximum body characters per message (default 4000) |
 | `--attachments` | List each message's attachments |
 | `--include-noise` | Do not rank Trash and Junk copies lower |
-| `--no-refresh` | Never sync or refresh; search the cache as it is |
+| `--no-refresh` | Do not launch the mail client to sync. Mail already on disk is still indexed before the search, so a message the client has stored is never missed |
 | `--json`, `--text` | Force JSON or human output |
+
+### What an empty result means
+
+Every `tb q` result states what it covered, so an empty answer can be trusted
+or not on evidence rather than on hope. JSON output carries:
+
+- `outcome`: `match`, `no_match` (nothing matched and coverage is verified),
+  or `coverage_unverified` (nothing matched, and tb cannot vouch that it saw
+  all mail in scope).
+- `coverage`: the folders in scope, how many are indexed up to their current
+  contents, any `stale_folders`, what the call did to the index (`ingest`),
+  whether the local store is known to be in step with the server
+  (`server_sync`: a running mail client, a sync that worked, or why not), and
+  the `reasons` for any unverified state.
+- `outside_window`: when a date-bounded search has no hit inside the window,
+  the nearest matches outside it. They are context, never results, and never
+  counted.
+
+`tb q` exits **3** when nothing matched and coverage is unverified. A watcher
+should branch on `outcome` or on that exit code, never on `count` alone:
+
+```bash
+tb q --from school.example --since 2026-01-09 --json ""
+case $? in
+  0) : ;;                    # match, or a verified no_match: read "outcome"
+  3) echo "cannot tell: coverage unverified" ;;
+  *) echo "query failed" ;;
+esac
+```
 
 ## Listing, reading and searching with the short commands
 

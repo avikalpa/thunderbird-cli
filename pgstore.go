@@ -162,6 +162,13 @@ func (s *pgStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, er
 	if q.messageID != "" {
 		where = append(where, fmt.Sprintf("message_id = %s", arg(q.messageID)))
 	}
+	if len(q.folderPrefixes) > 0 {
+		var ors []string
+		for _, pfx := range q.folderPrefixes {
+			ors = append(ors, fmt.Sprintf("(folder = %s OR left(folder, %s) = %s)", arg(pfx), arg(len(pfx)+1), arg(pfx+"/")))
+		}
+		where = append(where, "("+strings.Join(ors, " OR ")+")")
+	}
 	if q.folderLike != "" {
 		where = append(where, fmt.Sprintf("folder ILIKE '%%' || %s || '%%'", arg(q.folderLike)))
 	}
@@ -217,13 +224,18 @@ type queryOptions struct {
 	ftsExpr string
 	// sender narrows by From address; "who sent me X" is a top query shape and
 	// should not depend on the full-text index happening to hit that field.
-	sender     string
-	account    string
-	folderLike string
-	since      time.Time
-	till       time.Time
-	limit      int
-	profile    string
+	sender  string
+	account string
+	// folderPrefixes, when set, restricts results to folders at or under any
+	// of these profile-relative directories. It is how an account filter is
+	// applied: by where the mail lives, which cannot drift, rather than by
+	// the label stored beside it, which older builds wrote inconsistently.
+	folderPrefixes []string
+	folderLike     string
+	since          time.Time
+	till           time.Time
+	limit          int
+	profile        string
 	// messageID, when set, restricts results to one exact Message-ID. It is
 	// how a read finds the folder that holds a message without scanning them all.
 	messageID string

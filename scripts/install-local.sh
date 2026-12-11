@@ -14,7 +14,14 @@ BIN_NAME="${TB_BIN_NAME:-tb}"
 
 cd "$(dirname "$0")/.."
 echo "building..."
-go build -o bin/tb ./...
+# Stamp what was built. Without this a local build reports the fallback
+# version in meta.go and "commit: unknown", which cannot be told apart from an
+# old release and makes "which tb is running" unanswerable.
+VERSION=$(git describe --tags --always --dirty 2>/dev/null | sed 's/^v//')
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then COMMIT="$COMMIT-dirty"; fi
+BUILT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+go build -trimpath -ldflags "-X main.version=${VERSION:-unknown} -X main.commit=$COMMIT -X main.builtAt=$BUILT" -o bin/tb ./...
 
 SUDO=""
 if [ ! -w "$INSTALL_DIR" ]; then

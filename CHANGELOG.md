@@ -6,6 +6,33 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb q` no longer returns an empty result that only looks
+  authoritative.** Three defects could stack into a silent false negative for
+  a message that was already in the inbox file:
+  - `--no-refresh` searched the index as it was, however long ago it had last
+    read the mailbox files. Now every query compares each folder in scope with
+    what the index last ingested (metadata only) and catches up changed
+    folders before searching. `--no-refresh` only stops tb from launching the
+    mail client. A sync failure no longer prevents indexing mail that is
+    already on disk.
+  - An account with several identities was stored under a random one of them
+    on each ingest, and `--account` matched that stored label. Labels are now
+    the account's primary identity, folder-to-account matching is
+    longest-prefix on a path boundary, and `--account` (in `q`, `mail search`
+    and `reply`) accepts any address of an account and filters by the
+    account's folders. An address that names no account is an error that
+    lists the accounts and their aliases.
+  - A date-bounded query with no hit in the window returned out-of-window
+    matches as its results. They now appear under `outside_window`, and
+    `count` covers the window only.
+- `tb q` results carry `outcome` (`match`, `no_match`, `coverage_unverified`)
+  and a `coverage` block; it exits 3 when nothing matched and coverage is
+  unverified. A mail client already running for the profile counts as keeping
+  the local store in step, and is no longer launched again by `tb q`.
+- `scripts/install-local.sh` stamps the version, commit and build time, so a
+  locally built tb no longer reports the fallback version with
+  `commit: unknown`.
+
 - Alias identities now use their account's incoming login and their SMTP
   server's login when saving Sent copies. A failure after SMTP acceptance
   exits with code 3 and includes the Message-ID; `--json` reports

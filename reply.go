@@ -152,11 +152,15 @@ func (a *App) resolveReplyTarget(profile Profile, req replyRequest) (MailSummary
 	}
 	defer store.Close()
 
+	acctScope, err := resolveAccountScope(profile, req.Account)
+	if err != nil {
+		return MailSummary{}, err
+	}
 	hits, err := store.Search(context.Background(), queryOptions{
-		ftsExpr: ftsExpression(req.Query, "AND", true),
-		account: strings.ToLower(strings.TrimSpace(req.Account)),
-		profile: profile.Name,
-		limit:   0,
+		ftsExpr:        ftsExpression(req.Query, "AND", true),
+		folderPrefixes: acctScope.RelDirs,
+		profile:        profile.Name,
+		limit:          0,
 	})
 	if err != nil {
 		return MailSummary{}, err
