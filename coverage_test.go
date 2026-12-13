@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -559,68 +561,76 @@ func TestOpeningTheStoreDoesNotNeedTheWriteLock(t *testing.T) {
 	reader.Close()
 }
 
-func TestParallelStoreOpens(t *testing.T) {
+// storeStressChild is the body of one child process in the concurrency tests.
+// Production concurrency is between separate tb processes (a watcher, a timer,
+// an interactive search), so that is what these tests exercise. Concurrent
+// open/close inside ONE process can deadlock inside the bundled SQLite 3.51.1
+// itself, which tb never does.
+func TestStoreStressChild(t *testing.T) {
+	path := os.Getenv("TB_STRESS_CHILD_PATH")
+	if path == "" {
+		t.Skip("helper for the multi-process store tests")
+	}
+	mode := os.Getenv("TB_STRESS_CHILD_MODE")
+	for i := 0; i < 10; i++ {
+		st, err := openSQLiteStore(path)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if mode == "upsert" {
+			id := fmt.Sprintf("<%d-%d@example.test>", os.Getpid(), i)
+			if err := st.Upsert(t.Context(), []MailSummary{{Profile: "p", MessageID: id, Folder: "INBOX"}}); err != nil {
+				t.Fatalf("upsert: %v", err)
+			}
+		}
+		st.Close()
+	}
+}
+
+func runStoreStress(t *testing.T, mode string, procs int) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "index.db")
 	s, err := openSQLiteStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
-	errs := make(chan error, 160)
-	for g := 0; g < 16; g++ {
-		go func() {
-			for i := 0; i < 10; i++ {
-				st, err := openSQLiteStore(path)
-				if err == nil {
-					st.Close()
-				}
-				errs <- err
-			}
-		}()
+	var cmds []*exec.Cmd
+	var outs []*bytes.Buffer
+	for i := 0; i < procs; i++ {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestStoreStressChild$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "TB_STRESS_CHILD_PATH="+path, "TB_STRESS_CHILD_MODE="+mode)
+		out := &bytes.Buffer{}
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmds, outs = append(cmds, cmd), append(outs, out)
 	}
-	for i := 0; i < 160; i++ {
-		if err := <-errs; err != nil {
-			t.Fatalf("parallel open failed: %v", err)
+	for i, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("child %d (%s): %v\n%s", i, mode, err, outs[i])
 		}
 	}
 }
+
+func TestParallelStoreOpens(t *testing.T) { runStoreStress(t, "open", 16) }
 
 func TestStoreOpensPathsWithSpacesAndNonASCII(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "my index", "bücher #1.db")
-	s, err := openSQLiteStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("index not created at the requested path: %v", err)
-	}
-}
-
-func TestConcurrentUpsertsWait(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "index.db")
-	s, err := openSQLiteStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	errs := make(chan error, 64)
-	for g := 0; g < 8; g++ {
-		go func(g int) {
-			for i := 0; i < 8; i++ {
-				st, err := openSQLiteStore(path)
-				if err != nil {
-					errs <- err
-					continue
-				}
-				errs <- st.Upsert(t.Context(), []MailSummary{{Profile: "p", MessageID: fmt.Sprintf("<%d-%d@example.test>", g, i), Folder: "INBOX"}})
-				st.Close()
-			}
-		}(g)
-	}
-	for i := 0; i < 64; i++ {
-		if err := <-errs; err != nil {
-			t.Fatalf("concurrent upsert: %v", err)
+	base := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(base, "my index", "bücher #1.db"),
+		"/" + filepath.Join(base, "double-slash.db"), // "//tmp/..." must not become a URI host
+	} {
+		s, err := openSQLiteStore(path)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		s.Close()
+		if _, err := os.Stat(filepath.Clean(path)); err != nil {
+			t.Fatalf("index not created at %s: %v", path, err)
 		}
 	}
 }
+
+func TestConcurrentUpsertsWait(t *testing.T) { runStoreStress(t, "upsert", 8) }

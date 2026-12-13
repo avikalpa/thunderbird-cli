@@ -440,5 +440,10 @@ func sqliteRuntimeAvailable() bool {
 // share one index (a watcher, a timer, an interactive search), so every
 // connection waits up to five seconds for a writer instead of failing at once.
 func sqliteDSN(path string) string {
+	// Clean first: "//tmp/x.db" would otherwise read as a URI with host "tmp".
+	path = filepath.ToSlash(filepath.Clean(path))
+	if vol := filepath.VolumeName(path); vol != "" && !strings.HasPrefix(path, "/") {
+		path = "/" + path // file:/C:/... on Windows
+	}
 	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_txlock=immediate"
 }
