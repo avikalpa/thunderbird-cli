@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,11 @@ func openSQLiteStore(path string) (*sqliteStore, error) {
 	if err := mustMkdirParent(path); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	// The busy timeout goes in the DSN so it applies before the first
+	// statement (journal_mode included), not after it. _txlock=immediate makes
+	// a writer take the lock when its transaction starts, so concurrent
+	// writers queue on the timeout instead of failing at commit.
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -51,9 +56,6 @@ func (s *sqliteStore) ensureSchema(ctx context.Context) error {
 		`PRAGMA journal_mode=WAL;`,
 		`PRAGMA synchronous=NORMAL;`,
 		`PRAGMA temp_store=MEMORY;`,
-		// Several tb processes share one index (a watcher, a timer, an
-		// interactive search); wait for a writer instead of failing at once.
-		`PRAGMA busy_timeout=5000;`,
 		`CREATE TABLE IF NOT EXISTS tb_messages (
 			rowid INTEGER PRIMARY KEY,
 			profile TEXT NOT NULL,
@@ -155,6 +157,11 @@ func (s *sqliteStore) migrateColumns(ctx context.Context) error {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+			// Two tb processes creating the same fresh index race here; the
+			// loser finds the column already added, which is the goal.
+			if strings.Contains(err.Error(), "duplicate column name") {
+				continue
+			}
 			return fmt.Errorf("add column %s: %w", col, err)
 		}
 	}
@@ -427,4 +434,11 @@ func sqliteRuntimeAvailable() bool {
 	_ = f.Close()
 	_ = os.Remove(f.Name())
 	return true
+}
+
+// sqliteDSN builds the connection string for the index. Several tb processes
+// share one index (a watcher, a timer, an interactive search), so every
+// connection waits up to five seconds for a writer instead of failing at once.
+func sqliteDSN(path string) string {
+	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_txlock=immediate"
 }

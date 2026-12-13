@@ -584,3 +584,43 @@ func TestParallelStoreOpens(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreOpensPathsWithSpacesAndNonASCII(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "my index", "bücher #1.db")
+	s, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("index not created at the requested path: %v", err)
+	}
+}
+
+func TestConcurrentUpsertsWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	s, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	errs := make(chan error, 64)
+	for g := 0; g < 8; g++ {
+		go func(g int) {
+			for i := 0; i < 8; i++ {
+				st, err := openSQLiteStore(path)
+				if err != nil {
+					errs <- err
+					continue
+				}
+				errs <- st.Upsert(t.Context(), []MailSummary{{Profile: "p", MessageID: fmt.Sprintf("<%d-%d@example.test>", g, i), Folder: "INBOX"}})
+				st.Close()
+			}
+		}(g)
+	}
+	for i := 0; i < 64; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent upsert: %v", err)
+		}
+	}
+}
