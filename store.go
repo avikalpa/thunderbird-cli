@@ -87,3 +87,18 @@ func formatStoreTimestamp(t time.Time) string {
 	}
 	return t.UTC().Format(time.RFC3339)
 }
+
+// dropEmptyMessageIDs removes rows that older builds stored under an empty
+// Message-ID, one overwriting the next. Current builds never produce an empty
+// ID, so such a row is always a stale survivor that would list a message twice.
+//
+// It reads before it writes, so the common case (nothing to delete) never
+// takes the write lock, and a failure never fails opening the store: a busy
+// index must not stop a search.
+func dropEmptyMessageIDs(ctx context.Context, exists func(context.Context) (bool, error), del func(context.Context) error) {
+	found, err := exists(ctx)
+	if err != nil || !found {
+		return
+	}
+	_ = del(ctx)
+}

@@ -534,3 +534,53 @@ func TestLegacyEmptyMessageIDRowsAreDropped(t *testing.T) {
 		t.Fatalf("%d empty-id rows survived", n)
 	}
 }
+
+func TestOpeningTheStoreDoesNotNeedTheWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	writer, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	tx, err := writer.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO tb_messages (profile, message_id, folder) VALUES ('p', '<held@example.test>', 'INBOX')`); err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	// While an ingest holds the write lock, a search must still open the store.
+	reader, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatalf("open during a write transaction: %v", err)
+	}
+	reader.Close()
+}
+
+func TestParallelStoreOpens(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	s, err := openSQLiteStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	errs := make(chan error, 160)
+	for g := 0; g < 16; g++ {
+		go func() {
+			for i := 0; i < 10; i++ {
+				st, err := openSQLiteStore(path)
+				if err == nil {
+					st.Close()
+				}
+				errs <- err
+			}
+		}()
+	}
+	for i := 0; i < 160; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("parallel open failed: %v", err)
+		}
+	}
+}

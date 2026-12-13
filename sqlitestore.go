@@ -51,6 +51,9 @@ func (s *sqliteStore) ensureSchema(ctx context.Context) error {
 		`PRAGMA journal_mode=WAL;`,
 		`PRAGMA synchronous=NORMAL;`,
 		`PRAGMA temp_store=MEMORY;`,
+		// Several tb processes share one index (a watcher, a timer, an
+		// interactive search); wait for a writer instead of failing at once.
+		`PRAGMA busy_timeout=5000;`,
 		`CREATE TABLE IF NOT EXISTS tb_messages (
 			rowid INTEGER PRIMARY KEY,
 			profile TEXT NOT NULL,
@@ -129,12 +132,14 @@ func (s *sqliteStore) migrateColumns(ctx context.Context) error {
 		have[name] = true
 	}
 	rows.Close()
-	// Older builds stored every message without a Message-ID under the empty
-	// key, one row overwriting the next. Current builds never produce an
-	// empty ID, so such a row is always a stale survivor.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM tb_messages WHERE message_id = ''`); err != nil {
-		return fmt.Errorf("drop empty message ids: %w", err)
-	}
+	dropEmptyMessageIDs(ctx, func(ctx context.Context) (bool, error) {
+		var exists bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tb_messages WHERE message_id = '')`).Scan(&exists)
+		return exists, err
+	}, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM tb_messages WHERE message_id = ''`)
+		return err
+	})
 	for col, ddl := range map[string]string{
 		"recipients":  `ALTER TABLE tb_messages ADD COLUMN recipients TEXT`,
 		"list_id":     `ALTER TABLE tb_messages ADD COLUMN list_id TEXT`,

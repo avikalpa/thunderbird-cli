@@ -74,7 +74,18 @@ CREATE INDEX IF NOT EXISTS tb_messages_search_idx ON tb_messages USING GIN (to_t
 CREATE INDEX IF NOT EXISTS tb_messages_folder_idx ON tb_messages (profile, folder);
 CREATE INDEX IF NOT EXISTS tb_messages_account_idx ON tb_messages (profile, account);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	dropEmptyMessageIDs(ctx, func(ctx context.Context) (bool, error) {
+		var exists bool
+		err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tb_messages WHERE message_id = '')`).Scan(&exists)
+		return exists, err
+	}, func(ctx context.Context) error {
+		_, err := s.pool.Exec(ctx, `DELETE FROM tb_messages WHERE message_id = ''`)
+		return err
+	})
+	return nil
 }
 
 func (s *pgStore) Close() {
