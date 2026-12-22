@@ -65,6 +65,8 @@ func main() {
 		mailMain(append([]string{"q"}, os.Args[2:]...))
 	case "reply":
 		mailMain(append([]string{"reply"}, os.Args[2:]...))
+	case "wait-code":
+		mailMain(append([]string{"wait-code"}, os.Args[2:]...))
 	case "search":
 		// Convenience: allow `tb search ...` as shorthand for `tb mail search ...`.
 		mailMain(append([]string{"search"}, os.Args[2:]...))
@@ -85,6 +87,7 @@ func usage() {
 	log.Println("  mail      work with Thunderbird profiles/mailboxes (profiles/folders/recent/search/compose)")
 	log.Println("  q         ONE high-recall search over every account and folder (JSON when piped)")
 	log.Println("  reply     reply inside the correct thread (dry run unless --send)")
+	log.Println("  wait-code wait for a one-time sign-in code and print only the code")
 	log.Println("  list      shorthand for: tb mail recent ... (no folder = the inbox)")
 	log.Println("  tail      shorthand for: tb mail unified ...")
 	log.Println("  head      shorthand for: tb mail unified --oldest ...")

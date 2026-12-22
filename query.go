@@ -41,6 +41,7 @@ type queryRequest struct {
 	IncludeAll bool
 	NoRefresh  bool
 	Sender     string
+	Recipient  string
 	Attach     bool
 	WithBody   bool
 	BodyChars  int
@@ -66,7 +67,9 @@ func (a *App) agentQuery(req queryRequest) error {
 		return err
 	}
 	var notes []string
-	if acctScope.Label != "" && acctScope.Label != acctScope.Requested {
+	if acctScope.MatchedPlusAddress {
+		notes = append(notes, fmt.Sprintf("%s is a plus-address of account %s; searched that account's folders (use --to %s to filter recipients)", acctScope.Requested, acctScope.Label, acctScope.Requested))
+	} else if acctScope.Label != "" && acctScope.Label != acctScope.Requested {
 		notes = append(notes, fmt.Sprintf("%s is an identity of account %s; searched that account's folders", acctScope.Requested, acctScope.Label))
 	}
 
@@ -83,6 +86,13 @@ func (a *App) agentQuery(req queryRequest) error {
 	}
 	inScope := boxesInScope(boxes, acctScope)
 	cov := coverageJSON{Folders: len(inScope)}
+	dirToAccount, _ := a.accountDirIndex(profile)
+	for _, st := range accountSyncStates(inScope, dirToAccount, time.Now(), staleAccountThreshold) {
+		if st.Stale {
+			cov.StaleAccounts = append(cov.StaleAccounts, st)
+			notes = append(notes, fmt.Sprintf("account %s has not changed on disk in %s; verify it is syncing before treating no matches as unsent", st.Account, st.Age))
+		}
+	}
 
 	cacheAge := ""
 	cacheStale := true
@@ -140,7 +150,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		// cannot vouch for an empty answer.
 		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
 		cov.State = coverageUnverified
-		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov)
+		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
 	}
 
 	// Local side: bring the index up to the mailbox files before trusting it.
@@ -205,6 +215,7 @@ func (a *App) agentQuery(req queryRequest) error {
 	base := queryOptions{
 		folderPrefixes: acctScope.RelDirs,
 		sender:         req.Sender,
+		recipient:      req.Recipient,
 		profile:        profile.Name,
 	}
 
@@ -251,7 +262,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		found, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			notes = append(notes, fmt.Sprintf("store search failed (%v); scanned mailbox files directly", sErr))
-			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov)
+			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
 		}
 		if len(found) > 0 {
 			hits = found
@@ -403,14 +414,14 @@ func rankByImportance(hits []MailSummary, accounts map[string]bool) []MailSummar
 }
 
 // queryDirect is the cold-cache path: scan the mailbox files themselves.
-func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON) error {
+func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON, recipient string) error {
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
 	}
 	boxes = boxesInScope(boxes, acctScope)
 	dirToAccount, _ := a.accountDirIndex(profile)
-	hits, err := directSearchMailboxes(profile.Name, boxes, dirToAccount, query, limit, since, till, true)
+	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, true)
 	if err != nil {
 		return err
 	}

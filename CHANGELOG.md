@@ -6,6 +6,29 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
+  reply-to headers are now shown whenever present, so identifying who a sent
+  message went to no longer requires inspecting raw mbox files.
+- **Stale accounts are flagged in search results.** When a covered account's
+  mailbox files have not changed on disk in over 24 hours, `tb q` lists it in
+  `coverage.stale_accounts` with a note and `tb mail search` emits a warning,
+  so "No matches" is not read as "never sent".
+- **Plus-addresses in `--account` and `--to` recipient filter.** Passing
+  `--account name+tag@example.test` now resolves to the configured
+  `name@example.test` account instead of failing as unknown. Both `tb q` and
+  `tb mail search` now accept `--to <addr>` to filter on `To`/`Cc`.
+- **One-time sign-in code waiter (`tb wait-code` / `tb mail wait-code`).**
+  Polls IMAP directly when configured (or the local index with freshness
+  checks when `--mode local` is requested), filters by recipient, sender, and
+  `--since`, and prints only the extracted code. Exits `0` on match, `1` on
+  timeout against a fresh source, and `2` when the search failed or the source
+  was stale so a failure is never mistaken for "no code".
+- **Date-bounded SQLite search (`--since` / `--till`).** Keyword searches with
+  a date window of up to 5,000 messages now scan through the
+  `(profile, when_ts DESC)` index instead of evaluating full FTS5 posting lists
+  in pure-Go SQLite, turning narrow phrase queries with common words from
+  minutes into milliseconds.
+
 - **Damaged mail no longer counts as indexed.** A folder holding mail that
   cannot be parsed (a stretch with no `From ` separator line, or headers that do
   not parse) used to be recorded as fully indexed, so "no match" was reported as
