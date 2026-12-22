@@ -6,6 +6,22 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **Damaged mail no longer counts as indexed.** A folder holding mail that
+  cannot be parsed (a stretch with no `From ` separator line, or headers that do
+  not parse) used to be recorded as fully indexed, so "no match" was reported as
+  verified over messages tb had never read. `tb q` now lists such folders in
+  `coverage.folders_with_unreadable_messages` with a message and byte count,
+  does not report `verified` while any are in scope, and `tb mail search` warns
+  about them. `TB_ACCEPT_UNREADABLE=<folder>` turns a known case into `partial`
+  coverage with exit 0. A damaged folder is read in full whenever it changes, so
+  a repair is picked up without any command.
+- A read error part way through a folder no longer passes for the end of the
+  folder. The readable mail behind a damaged start can be opened with `--body`,
+  `tb read` and `--save-attachments`. A folder with a dot in its name and a
+  damaged start is still searched.
+- **Upgrade note:** the first search or fetch after upgrading reads every folder
+  once more, which can take several minutes on a large profile.
+
 - **`tb q` no longer returns an empty result that only looks
   authoritative.** Three defects could stack into a silent false negative for
   a message that was already in the inbox file:

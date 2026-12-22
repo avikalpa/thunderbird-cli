@@ -11,8 +11,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/emersion/go-mbox"
 )
 
 // `tb q` — one command that answers "find me the mail about X".
@@ -151,7 +149,7 @@ func (a *App) agentQuery(req queryRequest) error {
 	// launching the mail client, never from reading mail already on disk.
 	// Skipping this is how a reply delivered on the 9th stayed invisible to a
 	// watcher until the 11th.
-	stale, fpErr := staleFolders(ctx, store, profile, inScope)
+	stale, unreadable, fpErr := folderStates(ctx, store, profile, inScope)
 	if fpErr != nil {
 		cov.Reasons = append(cov.Reasons, fmt.Sprintf("could not read index fingerprints: %v", fpErr))
 	}
@@ -170,7 +168,7 @@ func (a *App) agentQuery(req queryRequest) error {
 			if ingErr != nil {
 				break
 			}
-			stale, fpErr = staleFolders(ctx, store, profile, inScope)
+			stale, unreadable, fpErr = folderStates(ctx, store, profile, inScope)
 			if fpErr != nil {
 				break
 			}
@@ -185,7 +183,15 @@ func (a *App) agentQuery(req queryRequest) error {
 	}
 	if fpErr == nil {
 		cov.StaleFolders = stale
-		cov.FoldersCurrent = len(inScope) - len(stale)
+		// A folder that is stale and damaged is one folder short, not two.
+		short := map[string]bool{}
+		for _, name := range stale {
+			short[strings.TrimSuffix(name, " (unreadable)")] = true
+		}
+		for _, u := range unreadable {
+			short[u.Folder] = true
+		}
+		cov.FoldersCurrent = len(inScope) - len(short)
 		if len(stale) > 0 {
 			cov.Reasons = append(cov.Reasons, fmt.Sprintf("%d folder(s) in scope are not fully indexed", len(stale)))
 		}
@@ -194,6 +200,7 @@ func (a *App) agentQuery(req queryRequest) error {
 	if len(cov.Reasons) > 0 {
 		cov.State = coverageUnverified
 	}
+	cov.addUnreadable(unreadable)
 
 	base := queryOptions{
 		folderPrefixes: acctScope.RelDirs,
@@ -439,7 +446,7 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 	outcome := outcomeMatch
 	if len(hits) == 0 {
 		outcome = outcomeNoMatch
-		if cov.State != coverageVerified {
+		if cov.State == coverageUnverified || cov.State == "" {
 			outcome = outcomeUnverified
 		}
 	}
@@ -469,11 +476,13 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		case len(hits) > 0:
 			emitErr = printSortedHits(hits, 0, true)
 			if cov.State != coverageVerified {
-				fmt.Printf("\nWARNING: coverage unverified: %s. Other matching mail may exist.\n", strings.Join(cov.Reasons, "; "))
+				fmt.Printf("\nWARNING: coverage %s: %s. Other matching mail may exist.\n", cov.State, strings.Join(cov.Reasons, "; "))
 			}
 		case outcome == outcomeUnverified:
 			fmt.Printf("NO MATCH, BUT COVERAGE IS UNVERIFIED for %q in profile %s: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
 			fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+		case cov.State == coveragePartial:
+			fmt.Printf("No matches for %q in profile %s in the mail tb could read. Not covered, and accepted by TB_ACCEPT_UNREADABLE: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
 		default:
 			fmt.Printf("No matches for %q in profile %s (coverage verified: %d/%d folders indexed current, %s).\n", query, scope.Profile, cov.FoldersCurrent, cov.Folders, cov.ServerSync)
 			fmt.Println("Nothing was filtered out by folder: q searches every folder in scope, including Junk and Trash.")
@@ -553,7 +562,12 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 			missing += len(ids)
 			continue
 		}
-		reader := mbox.NewReader(f)
+		reader, _, err := newMailboxReader(f)
+		if err != nil {
+			missing += len(ids)
+			_ = f.Close()
+			continue
+		}
 		remaining := len(ids)
 		for remaining > 0 {
 			msgReader, err := reader.NextMessage()
@@ -659,7 +673,7 @@ func (a *App) findByMessageID(profile Profile, id string) (MailSummary, error) {
 	}
 	dirToAccount, _ := a.accountDirIndex(profile)
 	for _, box := range boxes {
-		msgs, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0,
+		msgs, _, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0,
 			accountForPath(box.Path, dirToAccount), 0)
 		if err != nil {
 			continue

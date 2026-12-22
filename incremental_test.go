@@ -119,7 +119,7 @@ func TestScanMailboxFromReadsOnlyNewMessages(t *testing.T) {
 	writeMbox(t, path, first, mboxMessage("two", "Second"), mboxMessage("three", "Third"))
 
 	box := Mailbox{Name: "INBOX", Path: path}
-	msgs, err := scanMailboxFrom(box, int64(len(first)), "ops@example.org", 0, 0)
+	msgs, _, err := scanMailboxFrom(box, int64(len(first)), "ops@example.org", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestIncrementalMatchesFullScanForAppendedMail(t *testing.T) {
 	writeMbox(t, path, existing, appended)
 
 	box := Mailbox{Name: "INBOX", Path: path}
-	full, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0, "ops@example.org", 0)
+	full, _, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0, "ops@example.org", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestIncrementalMatchesFullScanForAppendedMail(t *testing.T) {
 		t.Fatalf("full scan found %d messages, want 4", len(full))
 	}
 
-	incremental, err := scanMailboxFrom(box, int64(len(existing)), "ops@example.org", 0, 0)
+	incremental, _, err := scanMailboxFrom(box, int64(len(existing)), "ops@example.org", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	mbox "github.com/emersion/go-mbox"
 )
 
 // Attachments.
@@ -187,7 +185,10 @@ func (a *App) saveMessageAttachments(profileName, messageID, folderLike, query, 
 			return err
 		}
 		defer f.Close()
-		reader := mbox.NewReader(f)
+		reader, _, err := newMailboxReader(f)
+		if err != nil {
+			return err
+		}
 		for {
 			msgReader, err := reader.NextMessage()
 			if err != nil {

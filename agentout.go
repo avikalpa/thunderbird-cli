@@ -51,7 +51,7 @@ type messageJSON struct {
 type resultJSON struct {
 	Query string `json:"query,omitempty"`
 	// Outcome is "match", "no_match" (nothing matched and coverage is
-	// verified), or "coverage_unverified" (nothing matched, and tb cannot
+	// verified, or "partial" by the operator's choice), or "coverage_unverified" (nothing matched, and tb cannot
 	// vouch that it saw all the mail in scope). Automations must branch on
 	// this, never on count alone.
 	Outcome  string        `json:"outcome,omitempty"`

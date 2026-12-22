@@ -58,7 +58,7 @@ func (a *App) buildIndex(profileName, folderLike, accountEmail string, tailCount
 	cache := &IndexFile{Folders: map[string]FolderIndex{}}
 	for _, b := range filtered {
 		fmt.Printf("Indexing %s...\n", b.Name)
-		more, err := searchMailbox(b, func(string) bool { return true }, 0, time.Time{}, time.Time{}, tailCount, accountEmail, tailCount)
+		more, _, err := searchMailbox(b, func(string) bool { return true }, 0, time.Time{}, time.Time{}, tailCount, accountEmail, tailCount)
 		if err != nil {
 			fmt.Printf("skip %s: %v\n", b.Name, err)
 			continue

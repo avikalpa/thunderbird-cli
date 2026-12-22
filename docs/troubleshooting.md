@@ -40,6 +40,37 @@ An empty result names the folders it searched. If they are not the folders you e
 `--profile` and `--account`, or see
 [How tb finds your profile](accounts-and-configuration.md#how-tb-finds-your-profile).
 
+## `tb` says messages could not be read
+
+```
+warn: about 36 message(s) (711.2KiB) in ImapMail/imap.example.com/Trash could not be read
+```
+
+The folder file holds mail that `tb` cannot parse. The usual shape is a stretch at the start of
+the file with no `From ` separator line, so there is no way to tell where one message ends and
+the next begins. A single message whose headers do not parse counts too. In a stretch without
+separators the number is an estimate, taken from the `Message-ID` lines in it; the byte count is
+exact. Readable mail in the same folder is indexed as usual.
+
+While such a folder is in scope, `tb q` does not report `verified` coverage, so an empty answer
+exits 3. To repair it, open the folder's properties in the mail client and choose
+**Repair Folder**. For an IMAP folder this downloads it again from the server, so anything the
+server no longer has is lost from the local copy: copy the folder file somewhere safe first. The
+next `tb q` sees that the file changed and reads it again.
+
+If you cannot or will not repair it, name the folder, exactly as the warning prints it, in
+`TB_ACCEPT_UNREADABLE` (comma-separated for several):
+
+```bash
+export TB_ACCEPT_UNREADABLE='ImapMail/imap.example.com/Trash'
+```
+
+An empty answer then reports `coverage.state` as `partial` and exits 0. The folder stays listed
+in the result. It is never reported as `verified`.
+
+One limit: a message with no separator line in the middle of a file is indistinguishable from
+the body of the message before it, so `tb` cannot count it.
+
 ## `--sync` fails with "cannot sync: no GUI session in this shell"
 
 This is expected over plain SSH when no mail client is running to join. `tb` fails on purpose:

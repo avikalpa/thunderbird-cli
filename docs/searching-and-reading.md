@@ -87,6 +87,11 @@ or not on evidence rather than on hope. JSON output carries:
   whether the local store is known to be in step with the server
   (`server_sync`: a running mail client, a sync that worked, or why not), and
   the `reasons` for any unverified state.
+- `coverage.folders_with_unreadable_messages`: folders in scope holding mail
+  that is on disk but cannot be parsed, with `unreadable_messages` and
+  `unreadable_bytes` for each. No search can find those messages, so coverage is
+  not `verified` while any are listed. See
+  [Troubleshooting](troubleshooting.md#tb-says-messages-could-not-be-read).
 - `outside_window`: when a date-bounded search has no hit inside the window,
   the nearest matches outside it. They are context, never results, and never
   counted.

@@ -108,16 +108,16 @@ type ingestOptions struct {
 // makes append-only incremental ingest possible. Older v1 values ("mtime:size")
 // are treated as "unknown size" and simply force one full rescan.
 func folderFingerprint(modTime time.Time, size int64) string {
-	return fmt.Sprintf("v3|%d|%d", modTime.UnixNano(), size)
+	return fmt.Sprintf("v4|%d|%d", modTime.UnixNano(), size)
 }
 
 // fingerprintIngestedSize reports the size tb last ingested to, if known.
 func fingerprintIngestedSize(fingerprint string) (int64, bool) {
 	parts := strings.Split(fingerprint, "|")
-	// v2 fingerprints predate capped-ingest and missing-Message-ID fixes, so a
-	// v2 folder may be only partly indexed. Treating them as unknown forces one
-	// full rescan per folder after an upgrade.
-	if len(parts) != 3 || parts[0] != "v3" {
+	// Older fingerprints came from builds that could leave a folder partly
+	// indexed, or (v3) skip unreadable messages without recording it. Treating
+	// them as unknown forces one full rescan per folder after an upgrade.
+	if len(parts) != 3 || parts[0] != "v4" {
 		return 0, false
 	}
 	size, err := strconv.ParseInt(parts[2], 10, 64)
@@ -1285,6 +1285,20 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 		log.Printf("warn: search store failed, scanning mailbox files directly: %v", err)
 		return a.searchDirect(profile, query, folderLike, accountEmail, limit, raw, since, till, fuzzy)
 	}
+	var warnings []string
+	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
+		boxes = boxesInScope(boxes, acctScope)
+		if folderLike != "" {
+			var named []Mailbox
+			for _, b := range boxes {
+				if strings.Contains(strings.ToLower(b.Name), strings.ToLower(folderLike)) {
+					named = append(named, b)
+				}
+			}
+			boxes = named
+		}
+		warnings = unreadableWarnings(ctx, store, profile, boxes)
+	}
 	if len(hits) == 0 {
 		if !since.IsZero() || !till.IsZero() {
 			fallbackHits, fallbackErr := store.Search(ctx, queryOptions{
@@ -1298,11 +1312,21 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 				fmt.Println("No matches in the requested date range.")
 				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
+				for _, w := range warnings {
+					fmt.Println(w)
+				}
 				return nil
 			}
 		}
 		fmt.Println("No matches.")
+		for _, w := range warnings {
+			fmt.Println(w)
+		}
 		return nil
+	}
+	// The hits are for stdout; a script parsing them must not meet these.
+	for _, w := range warnings {
+		log.Print(w)
 	}
 	return printHits(hits, limit, raw)
 }
@@ -1433,7 +1457,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		fp := folderFingerprint(fi.ModTime(), fi.Size())
 		fpKey := fingerprintKey(profile.Name, b.Path)
 		prevFingerprint := fpCache[fpKey]
-		if !fullRescan && prevFingerprint == fp {
+		if !fullRescan && fingerprintCurrent(prevFingerprint, fp) {
 			// Unchanged folder; skip ingest.
 			continue
 		}
@@ -1445,6 +1469,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 		// Disabled for --full/--prune, which need every message to rebuild
 		// keepIDs.
 		var msgs []MailSummary
+		var damage scanDamage
 		offset, incremental := int64(0), false
 		if !fullRescan {
 			if prevSize, known := fingerprintIngestedSize(prevFingerprint); known {
@@ -1452,7 +1477,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			}
 		}
 		if incremental {
-			msgs, err = scanMailboxFrom(b, offset, targetAccount, opts.maxMessages, opts.tailCount)
+			msgs, damage, err = scanMailboxFrom(b, offset, targetAccount, opts.maxMessages, opts.tailCount)
 			if err != nil {
 				// A bad offset must never mean silently missing mail.
 				log.Printf("warn: incremental ingest of %s failed (%v); falling back to a full scan", b.Name, err)
@@ -1462,7 +1487,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			}
 		}
 		if !incremental {
-			msgs, err = searchMailbox(b, func(string) bool { return true }, 0, time.Time{}, time.Time{}, opts.maxMessages, targetAccount, opts.tailCount)
+			msgs, damage, err = searchMailbox(b, func(string) bool { return true }, 0, time.Time{}, time.Time{}, opts.maxMessages, targetAccount, opts.tailCount)
 			scannedBytes += fi.Size()
 		}
 		if err != nil {
@@ -1484,7 +1509,7 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 			continue
 		}
 		fullyScanned[fpKey] = true
-		if err := store.SetMeta(ctx, fpKey, fp); err != nil {
+		if err := store.SetMeta(ctx, fpKey, withDamage(fp, damage)); err != nil {
 			log.Printf("warn: save fingerprint %s: %v", b.Name, err)
 		}
 	}
@@ -2103,7 +2128,7 @@ func (a *App) listMailboxes(p Profile) ([]Mailbox, error) {
 			// Thunderbird folder files have no extension, but a folder can be
 			// NAMED with a dot ("Receipts.2026"). Skipping every dotted name
 			// hid those folders from every search; sniff them instead.
-			if ext != "" && ext != ".mbox" && !looksLikeMbox(path) {
+			if ext != "" && ext != ".mbox" && !looksLikeMbox(path) && !hasSummaryFile(path) {
 				return nil
 			}
 			if strings.HasSuffix(base, ".msf") || strings.HasSuffix(base, ".dat") || strings.HasSuffix(base, ".json") || strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".sqlite") {
@@ -2597,7 +2622,10 @@ func readMailboxRecent(box Mailbox, limit int, query string) ([]MailSummary, err
 		return nil, err
 	}
 	defer f.Close()
-	reader := mbox.NewReader(f)
+	reader, _, err := newMailboxReader(f)
+	if err != nil {
+		return nil, err
+	}
 	query = strings.ToLower(query)
 	var buf []MailSummary
 	for {
@@ -2824,7 +2852,7 @@ func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[str
 	var hits []MailSummary
 	for _, box := range candidates {
 		account := accountForPath(box.Path, dirToAccount)
-		boxHits, err := searchMailbox(box, match, limit, since, till, 0, account, 0)
+		boxHits, _, err := searchMailbox(box, match, limit, since, till, 0, account, 0)
 		if err != nil {
 			log.Printf("warn: search %s: %v", box.Name, err)
 			continue
@@ -2870,7 +2898,7 @@ func findMailBinary() (string, error) {
 }
 
 func (a *App) buildFolderIndex(box Mailbox, accountLabel string, maxMessages int, tailCount int) (FolderIndex, error) {
-	full, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, maxMessages, accountLabel, tailCount)
+	full, _, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, maxMessages, accountLabel, tailCount)
 	if err != nil {
 		return FolderIndex{}, err
 	}
@@ -2887,10 +2915,10 @@ func (a *App) buildFolderIndex(box Mailbox, accountLabel string, maxMessages int
 	}, nil
 }
 
-func searchMailbox(box Mailbox, match matcherFunc, limit int, since, till time.Time, maxMessages int, accountLabel string, tailCount int) ([]MailSummary, error) {
+func searchMailbox(box Mailbox, match matcherFunc, limit int, since, till time.Time, maxMessages int, accountLabel string, tailCount int) ([]MailSummary, scanDamage, error) {
 	f, err := os.Open(box.Path)
 	if err != nil {
-		return nil, err
+		return nil, scanDamage{}, err
 	}
 	defer f.Close()
 	return scanMailboxReader(f, box, match, limit, since, till, maxMessages, accountLabel, tailCount)
@@ -2901,42 +2929,52 @@ func searchMailbox(box Mailbox, match matcherFunc, limit int, since, till time.T
 // mbox files grow by appending, so re-reading the whole file to pick up a few
 // new messages means scanning megabytes to find kilobytes. The caller is
 // responsible for proving the offset is still a valid message boundary.
-func scanMailboxFrom(box Mailbox, offset int64, accountLabel string, maxMessages, tailCount int) ([]MailSummary, error) {
+func scanMailboxFrom(box Mailbox, offset int64, accountLabel string, maxMessages, tailCount int) ([]MailSummary, scanDamage, error) {
 	f, err := os.Open(box.Path)
 	if err != nil {
-		return nil, err
+		return nil, scanDamage{}, err
 	}
 	defer f.Close()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
+		return nil, scanDamage{}, err
 	}
 	return scanMailboxReader(f, box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, maxMessages, accountLabel, tailCount)
 }
 
-func scanMailboxReader(r io.Reader, box Mailbox, match matcherFunc, limit int, since, till time.Time, maxMessages int, accountLabel string, tailCount int) ([]MailSummary, error) {
-	reader := mbox.NewReader(r)
+func scanMailboxReader(r io.Reader, box Mailbox, match matcherFunc, limit int, since, till time.Time, maxMessages int, accountLabel string, tailCount int) ([]MailSummary, scanDamage, error) {
+	reader, damage, err := newMailboxReader(r)
+	if err != nil {
+		return nil, damage, err
+	}
 	var hits []MailSummary
 	seen := 0
-	warnCount := 0
 	for {
 		msgReader, err := reader.NextMessage()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			// Skip bad messages but return what we have so far.
-			if warnCount < 3 {
-				log.Printf("warn: %s: %v", box.Name, err)
-			}
-			warnCount++
-			continue
+			// The file could not be read to its end. Returning the error keeps
+			// the folder from being recorded as indexed.
+			return hits, damage, err
 		}
 		seen++
 		if maxMessages > 0 && seen > maxMessages && tailCount == 0 {
 			break
 		}
-		summary, searchText, err := parseMessage(msgReader, box.Name)
-		if err != nil {
+		meter := &messageMeter{r: msgReader}
+		summary, searchText, parseErr := parseMessage(meter, box.Name)
+		if parseErr != nil {
+			_, _ = io.Copy(io.Discard, meter)
+		}
+		if meter.err != nil {
+			return hits, damage, meter.err
+		}
+		if parseErr != nil {
+			if meter.content {
+				damage.Messages++
+				damage.Bytes += meter.n
+			}
 			continue
 		}
 		if !since.IsZero() && !summary.When.IsZero() && summary.When.Before(since) {
@@ -2967,7 +3005,10 @@ func scanMailboxReader(r io.Reader, box Mailbox, match matcherFunc, limit int, s
 			}
 		}
 	}
-	return hits, nil
+	if damage.any() {
+		log.Printf("warn: %s", unreadableFolder{Folder: box.Name, Messages: damage.Messages, Bytes: damage.Bytes})
+	}
+	return hits, damage, nil
 }
 
 func rawSearch(query string, boxes []Mailbox, limit int, noFancy bool) error {
@@ -3193,7 +3234,12 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		if err != nil {
 			return err
 		}
-		reader := mbox.NewReader(f)
+		reader, _, err := newMailboxReader(f)
+		if err != nil {
+			skips.note("show", target.Name, err)
+			_ = f.Close()
+			continue
+		}
 		targetAccount := accountEmail
 		if targetAccount == "" {
 			targetAccount = accountForPath(target.Path, dirToAccount)
@@ -3207,8 +3253,9 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 				break
 			}
 			if err != nil {
+				// A read error repeats; leave this folder.
 				skips.note("show", target.Name, err)
-				continue
+				break
 			}
 			var src io.Reader = msgReader
 			if len(needle) > 0 {
@@ -3613,6 +3660,13 @@ func preferFolder(boxes []Mailbox, folder string) []Mailbox {
 		}
 	}
 	return boxes
+}
+
+// hasSummaryFile reports whether the mail client keeps a summary (.msf) beside
+// the file, which marks it as a folder even when its start is damaged.
+func hasSummaryFile(path string) bool {
+	_, err := os.Stat(path + ".msf")
+	return err == nil
 }
 
 // looksLikeMbox reports whether a file is an mbox folder: empty, or starting

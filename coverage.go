@@ -28,6 +28,9 @@ const (
 
 	coverageVerified   = "verified"
 	coverageUnverified = "unverified"
+	// coveragePartial: complete except for unreadable mail that the operator
+	// has accepted by name.
+	coveragePartial = "partial"
 )
 
 // errCoverageUnverified makes `tb q` exit 3 after printing its result: nothing
@@ -36,14 +39,18 @@ var errCoverageUnverified = errors.New("no match, and the search could not verif
 
 type coverageJSON struct {
 	// State is "verified" only when every folder in scope was indexed up to its
-	// current on-disk contents AND the local mail store is known to be kept
-	// in step with the server (a running mail client, or a sync that worked).
+	// current on-disk contents with nothing unreadable in it, AND the local
+	// mail store is known to be kept in step with the server (a running mail
+	// client, or a sync that worked).
 	State string `json:"state"`
 	// Folders and FoldersCurrent count the folders in scope and how many of
 	// them the index has fully caught up with.
 	Folders        int      `json:"folders_in_scope"`
 	FoldersCurrent int      `json:"folders_indexed_current"`
 	StaleFolders   []string `json:"stale_folders,omitempty"`
+	// Unreadable lists the folders in scope holding messages that could not be
+	// parsed, which no search can find.
+	Unreadable []unreadableFolder `json:"folders_with_unreadable_messages,omitempty"`
 	// Ingest says what this call did to the index before searching.
 	Ingest string `json:"ingest"`
 	// ServerSync says whether the local mail store is known to match the
@@ -160,26 +167,29 @@ func boxesInScope(boxes []Mailbox, scope accountScope) []Mailbox {
 	return out
 }
 
-// staleFolders compares each folder's current size and mtime with what the
-// index last ingested. It reads metadata only, so it is cheap enough to run on
-// every query.
-func staleFolders(ctx context.Context, store messageStore, profile Profile, boxes []Mailbox) ([]string, error) {
+// folderStates compares each folder's current size and mtime with what the
+// index last ingested, and collects the unreadable mail recorded for each. It
+// reads metadata only, so it is cheap enough to run on every query.
+func folderStates(ctx context.Context, store messageStore, profile Profile, boxes []Mailbox) (stale []string, unreadable []unreadableFolder, err error) {
 	fps, err := store.GetMetaPrefix(ctx, fmt.Sprintf("fp|%s|", profile.Name))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var stale []string
 	for _, b := range boxes {
-		fi, err := os.Stat(b.Path)
-		if err != nil {
+		stored := fps[fingerprintKey(profile.Name, b.Path)]
+		if d := fingerprintDamage(stored); d.any() {
+			unreadable = append(unreadable, unreadableFolder{Folder: b.Name, Messages: d.Messages, Bytes: d.Bytes})
+		}
+		fi, statErr := os.Stat(b.Path)
+		if statErr != nil {
 			stale = append(stale, b.Name+" (unreadable)")
 			continue
 		}
-		if fps[fingerprintKey(profile.Name, b.Path)] != folderFingerprint(fi.ModTime(), fi.Size()) {
+		if !fingerprintCurrent(stored, folderFingerprint(fi.ModTime(), fi.Size())) {
 			stale = append(stale, b.Name)
 		}
 	}
-	return stale, nil
+	return stale, unreadable, nil
 }
 
 // mailClientRunning reports whether Thunderbird or Betterbird is running for
