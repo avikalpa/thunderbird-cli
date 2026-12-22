@@ -82,3 +82,15 @@ func TestSQLiteStoreRoundTrip(t *testing.T) {
 		t.Fatalf("CountMessages() = %d, want 1", count)
 	}
 }
+
+func TestSQLiteURIPathKeepsShareNamesOutOfTheHost(t *testing.T) {
+	for _, c := range []struct{ path, vol, want string }{
+		{"/home/u/index.db", "", "/home/u/index.db"},
+		{"C:/Users/u/index.db", "C:", "/C:/Users/u/index.db"},
+		{"//server/share/index.db", "//server/share", "////server/share/index.db"},
+	} {
+		if got := sqliteURIPath(c.path, c.vol); got != c.want {
+			t.Errorf("sqliteURIPath(%q, %q) = %q, want %q", c.path, c.vol, got, c.want)
+		}
+	}
+}

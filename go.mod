@@ -9,7 +9,7 @@ require (
 	github.com/jackc/pgx/v5 v5.7.6
 	github.com/spf13/pflag v1.0.10
 	golang.org/x/mod v0.33.0
-	modernc.org/sqlite v1.44.0
+	modernc.org/sqlite v1.46.2
 )
 
 require (

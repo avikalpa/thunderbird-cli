@@ -442,8 +442,22 @@ func sqliteRuntimeAvailable() bool {
 func sqliteDSN(path string) string {
 	// Clean first: "//tmp/x.db" would otherwise read as a URI with host "tmp".
 	path = filepath.ToSlash(filepath.Clean(path))
-	if vol := filepath.VolumeName(path); vol != "" && !strings.HasPrefix(path, "/") {
-		path = "/" + path // file:/C:/... on Windows
-	}
+	path = sqliteURIPath(path, filepath.VolumeName(path))
 	return "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_txlock=immediate"
+}
+
+// sqliteURIPath shapes a cleaned, slash-separated path for a file: URI. vol is
+// its Windows volume name, empty elsewhere.
+func sqliteURIPath(path, vol string) string {
+	switch {
+	case vol == "":
+		return path
+	case strings.HasPrefix(path, "//"):
+		// A share, //server/share. After "file:" its server name would read as
+		// the URI's host; an empty host in front keeps it in the path.
+		return "//" + path
+	case !strings.HasPrefix(path, "/"):
+		return "/" + path // file:/C:/...
+	}
+	return path
 }

@@ -19,6 +19,10 @@ This file is the second product surface after the README. It should tell a serio
   folder. The readable mail behind a damaged start can be opened with `--body`,
   `tb read` and `--save-attachments`. A folder with a dot in its name and a
   damaged start is still searched.
+- The bundled SQLite moves from 3.51.1 to 3.51.3, which fixes a deadlock on
+  concurrent open and close and a rare WAL corruption.
+- An index on a Windows network share is opened as that path, where the server
+  name used to be read as a URI host.
 - **Upgrade note:** the first search or fetch after upgrading reads every folder
   once more, which can take several minutes on a large profile.
 
