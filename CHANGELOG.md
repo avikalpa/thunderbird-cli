@@ -20,9 +20,14 @@ This file is the second product surface after the README. It should tell a serio
 - **One-time sign-in code waiter (`tb wait-code` / `tb mail wait-code`).**
   Polls IMAP directly when configured (or the local index with freshness
   checks when `--mode local` is requested), filters by recipient, sender, and
-  `--since`, and prints only the extracted code. Exits `0` on match, `1` on
-  timeout against a fresh source, and `2` when the search failed or the source
-  was stale so a failure is never mistaken for "no code".
+  `--since`, and prints only the extracted code. Exit `0` prints the code. Exit
+  `1` means every account and every existing folder in scope was searched and
+  nothing was failing at the deadline. Exit `2` names what was not searched: an
+  account that could not be reached, a folder that was refused or never
+  answered, a message that could not be read, a POP3 account, or a stale local
+  store. The command ends at about `--timeout` even against a server that stops
+  answering, and a code it has already read is printed whatever fails later.
+  `tb wait-code --from noreply@example.test --timeout 90s`
 - **Date-bounded SQLite search (`--since` / `--till`).** Keyword searches with
   a date window of up to 5,000 messages now scan through the
   `(profile, when_ts DESC)` index instead of evaluating full FTS5 posting lists

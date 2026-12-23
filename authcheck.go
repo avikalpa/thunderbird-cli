@@ -157,20 +157,43 @@ func openAccountIMAP(account sendAccountConfig) (*client.Client, func(), error) 
 var loadAccountIMAPCredential = loadStoredLoginCredential
 
 func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*client.Client, func(), error) {
-	imapClient, stop, err := dialIMAPContextWithStop(ctx, account.Incoming)
+	return openAccountIMAPIdle(ctx, account, 0)
+}
+
+// imapLogoutTimeout bounds the goodbye: a server that never answers LOGOUT
+// must not hold up a command that already has its result.
+const imapLogoutTimeout = 2 * time.Second
+
+func logoutWithin(imapClient *client.Client, limit time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		_ = imapClient.Logout()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		_ = imapClient.Terminate()
+	}
+}
+
+// openAccountIMAPIdle connects and signs in. A non-zero idle also bounds how
+// long the mail server or the token server may stay silent.
+func openAccountIMAPIdle(ctx context.Context, account sendAccountConfig, idle time.Duration) (*client.Client, func(), error) {
+	imapClient, stop, err := dialIMAPIdle(ctx, account.Incoming, idle)
 	if err != nil {
 		addr := fmt.Sprintf("%s:%d", account.Incoming.Hostname, account.Incoming.Port)
 		return nil, nil, fmt.Errorf("connect IMAP %s: %w", addr, err)
 	}
 	cleanup := func() {
-		if stop != nil {
-			stop()
-		}
+		// The hook that closes the connection when ctx ends stays in place
+		// through the logout.
+		defer stop()
 		if ctx.Err() != nil {
 			_ = imapClient.Terminate()
 			return
 		}
-		_ = imapClient.Logout()
+		logoutWithin(imapClient, imapLogoutTimeout)
 	}
 	if err := ctx.Err(); err != nil {
 		cleanup()
@@ -183,7 +206,12 @@ func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*cl
 			cleanup()
 			return nil, nil, err
 		}
-		accessToken, err := refreshAccessTokenContext(ctx, account, refreshToken)
+		tokenCtx, cancelToken := ctx, context.CancelFunc(func() {})
+		if idle > 0 {
+			tokenCtx, cancelToken = context.WithTimeout(ctx, idle)
+		}
+		accessToken, err := refreshAccessTokenContext(tokenCtx, account, refreshToken)
+		cancelToken()
 		if err != nil {
 			cleanup()
 			return nil, nil, err

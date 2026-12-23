@@ -5,24 +5,20 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"net/textproto"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/emersion/go-imap"
 )
 
 var (
-	// errWaitTimeout means every poll succeeded against a fresh source and no
-	// matching sign-in code arrived before the deadline. Exit code 1.
+	// errWaitTimeout means every account and every existing folder was searched,
+	// nothing was failing when the deadline came, and no matching sign-in code
+	// had arrived. Exit code 1.
 	errWaitTimeout = errors.New("timed out waiting for sign-in code")
-	// errWaitSearchFailed means the search backend or IMAP connection failed.
-	// It must never be treated as "no code". Exit code 2.
+	// errWaitSearchFailed means something in scope was not searched: an account,
+	// a folder or a message. It must never be treated as "no code". Exit code 2.
 	errWaitSearchFailed = errors.New("search failed while waiting for sign-in code")
 	// errWaitStale means the local mail store is not known to be fresh enough to
 	// vouch that no code arrived. Exit code 2.
@@ -66,10 +62,14 @@ func extractOTPCode(subject, body string, custom *regexp.Regexp) (string, bool) 
 	if custom != nil {
 		for _, src := range []string{subject, body} {
 			if m := custom.FindStringSubmatch(src); len(m) > 0 {
+				code := m[0]
 				if len(m) > 1 && m[1] != "" {
-					return strings.TrimSpace(m[1]), true
+					code = m[1]
 				}
-				return strings.TrimSpace(m[0]), true
+				// A pattern that can match nothing has not found a code.
+				if code = strings.TrimSpace(code); code != "" {
+					return code, true
+				}
 			}
 		}
 		return "", false
@@ -202,156 +202,6 @@ func accountLabel(sa sendAccountConfig) string {
 	return sa.Incoming.Hostname
 }
 
-func pollIMAPAccounts(
-	pollCtx context.Context,
-	sendAccts []sendAccountConfig,
-	opts waitCodeOptions,
-	pollOne func(context.Context, sendAccountConfig, []string, waitCodeOptions) ([]MailSummary, error),
-) ([]MailSummary, error) {
-	type acctResult struct {
-		account string
-		msgs    []MailSummary
-		err     error
-	}
-	results := make([]acctResult, len(sendAccts))
-	var wg sync.WaitGroup
-	for i, sa := range sendAccts {
-		wg.Add(1)
-		go func(idx int, acct sendAccountConfig) {
-			defer wg.Done()
-			mailboxes := defaultAuthcheckMailboxes(acct)
-			if opts.Folder != "" {
-				mailboxes = []string{opts.Folder}
-			}
-			msgs, pErr := pollOne(pollCtx, acct, mailboxes, opts)
-			results[idx] = acctResult{account: accountLabel(acct), msgs: msgs, err: pErr}
-		}(i, sa)
-	}
-	wg.Wait()
-	var all []MailSummary
-	var failed []string
-	for _, r := range results {
-		if r.err != nil {
-			msg := strings.TrimPrefix(r.err.Error(), errWaitSearchFailed.Error()+": ")
-			failed = append(failed, fmt.Sprintf("%s: %s", r.account, msg))
-			continue
-		}
-		all = append(all, r.msgs...)
-	}
-	if len(failed) > 0 {
-		if _, ok := findMatchingCode(all, opts); ok {
-			return all, nil
-		}
-		return nil, retryablePollError{
-			err: fmt.Errorf("%w: %s", errWaitSearchFailed, strings.Join(failed, "; ")),
-		}
-	}
-	return all, nil
-}
-
-// retryablePollError marks a transient or partial account failure during polling.
-// waitForCode keeps polling until the deadline so a late code on a healthy
-// account can still win, then returns the wrapped error (exit 2) if no code
-// arrives and the failure persisted.
-type retryablePollError struct {
-	err error
-}
-
-func (e retryablePollError) Error() string { return e.err.Error() }
-func (e retryablePollError) Unwrap() error { return e.err }
-
-// waitForCode polls until a matching message yields a code or the deadline
-// passes. A non-retryable poll error immediately returns errWaitSearchFailed
-// (or preserves errWaitStale) so callers never mistake a broken or stale search
-// for "no code". Retryable partial-account errors keep polling until the
-// deadline and only return errWaitSearchFailed if no code arrives.
-func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary, error), opts waitCodeOptions) (string, error) {
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = 2 * time.Minute
-	}
-	interval := opts.Interval
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
-	perPollTimeout := 15 * time.Second
-	if timeout < perPollTimeout {
-		perPollTimeout = timeout
-	}
-	deadline := time.Now().Add(timeout)
-	timeoutErr := errWaitTimeout
-	if !opts.Since.IsZero() {
-		timeoutErr = fmt.Errorf("%w (since %s)", errWaitTimeout, opts.Since.Format(time.RFC3339))
-	}
-	completedFullPoll := false
-	var lastErr error
-	finish := func() (string, error) {
-		if lastErr != nil {
-			return "", lastErr
-		}
-		if !completedFullPoll {
-			return "", fmt.Errorf("%w: search did not finish across all accounts and folders before timeout", errWaitSearchFailed)
-		}
-		return "", timeoutErr
-	}
-	for {
-		rem := time.Until(deadline)
-		if rem <= 0 || ctx.Err() != nil {
-			return finish()
-		}
-		pollTimeout := perPollTimeout
-		if rem < pollTimeout {
-			pollTimeout = rem
-		}
-		pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
-		msgs, err := poll(pollCtx)
-		pollDeadlineHit := errors.Is(pollCtx.Err(), context.DeadlineExceeded) && !time.Now().Before(deadline)
-		cancel()
-		if err != nil {
-			if errors.Is(err, errWaitStale) {
-				return "", err
-			}
-			if pollDeadlineHit {
-				if !completedFullPoll && lastErr == nil {
-					var retryErr retryablePollError
-					if errors.As(err, &retryErr) {
-						lastErr = retryErr.err
-					} else if errors.Is(err, errWaitSearchFailed) {
-						lastErr = err
-					} else {
-						lastErr = fmt.Errorf("%w: %v", errWaitSearchFailed, err)
-					}
-				}
-				return finish()
-			}
-			var retryErr retryablePollError
-			if errors.As(err, &retryErr) {
-				lastErr = retryErr.err
-			} else {
-				if errors.Is(err, errWaitSearchFailed) {
-					return "", err
-				}
-				return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
-			}
-		} else {
-			completedFullPoll = true
-			lastErr = nil
-			if code, ok := findMatchingCode(msgs, opts); ok {
-				return code, nil
-			}
-		}
-		rem = time.Until(deadline)
-		if rem <= 0 || rem <= interval {
-			return finish()
-		}
-		select {
-		case <-ctx.Done():
-			return finish()
-		case <-time.After(interval):
-		}
-	}
-}
-
 func runWaitCodeCLI(app *App, args []string) error {
 	cmd := flag.NewFlagSet("wait-code", flag.ExitOnError)
 	profileName := cmd.String("profile", "", "profile name or path")
@@ -416,7 +266,10 @@ func runWaitCodeCLI(app *App, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(code)
+	// Exit 0 promises a code on stdout.
+	if _, err := fmt.Println(code); err != nil {
+		return fmt.Errorf("%w: print code: %v", errWaitSearchFailed, err)
+	}
 	return nil
 }
 
@@ -485,14 +338,50 @@ func listIMAPAccounts(profile Profile) ([]sendAccountConfig, error) {
 	return out, nil
 }
 
+// popAccountNames lists the POP3 accounts of a profile. They receive mail that
+// no IMAP poll can see.
+func popAccountNames(profile Profile) []string {
+	prefs, err := parsePrefs(filepath.Join(profile.AbsolutePath, "prefs.js"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, accountID := range splitCSV(prefs["mail.accountmanager.accounts"]) {
+		serverID := strings.TrimSpace(prefs["mail.account."+accountID+".server"])
+		if serverID == "" || !strings.EqualFold(strings.TrimSpace(prefs["mail.server."+serverID+".type"]), "pop3") {
+			continue
+		}
+		name := serverPrefUsername(prefs, "mail.server", serverID)
+		if ids := splitCSV(prefs["mail.account."+accountID+".identities"]); len(ids) > 0 {
+			if email := strings.TrimSpace(prefs["mail.identity."+strings.TrimSpace(ids[0])+".useremail"]); email != "" {
+				name = email
+			}
+		}
+		if name == "" {
+			name = accountID
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error) {
+	// Everything, including reading the profile, runs under --timeout.
+	return waitForCode(ctx, opts, func(context.Context) ([]waitSource, error) {
+		return a.waitSources(opts)
+	})
+}
+
+// waitSources works out what has to be searched: the IMAP accounts in scope, or
+// the local mail store when there is no server to ask.
+func (a *App) waitSources(opts waitCodeOptions) ([]waitSource, error) {
 	profile, err := a.resolveProfile(opts.Profile)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+		return nil, err
 	}
 	acctScope, err := resolveAccountScope(profile, opts.Account)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+		return nil, err
 	}
 	mode := opts.Mode
 	if mode == "" {
@@ -501,11 +390,12 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 	switch mode {
 	case "auto", "imap", "local":
 	default:
-		return "", fmt.Errorf("%w: unknown --mode %q (use auto, imap, or local)", errWaitSearchFailed, mode)
+		return nil, fmt.Errorf("unknown --mode %q (use auto, imap, or local)", mode)
 	}
 
 	var sendAccts []sendAccountConfig
-	if mode == "imap" || mode == "auto" {
+	var unpollable []string
+	if mode != "local" {
 		lookup := acctScope.Label
 		resolved := false
 		if lookup != "" {
@@ -514,9 +404,9 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 				resolved = true
 			} else if mode == "imap" {
 				if sErr != nil {
-					return "", fmt.Errorf("%w: %v", errWaitSearchFailed, sErr)
+					return nil, sErr
 				}
-				return "", fmt.Errorf("%w: no IMAP server configured for account %s", errWaitSearchFailed, lookup)
+				return nil, fmt.Errorf("no IMAP server configured for account %s", lookup)
 			}
 		} else if toBase := stripPlusAddress(opts.To); toBase != "" {
 			if sa, sErr := resolveSendAccount(profile, toBase); sErr == nil && sa.Incoming.Hostname != "" {
@@ -528,182 +418,27 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 			accts, lErr := listIMAPAccounts(profile)
 			if lErr == nil && len(accts) > 0 {
 				sendAccts = accts
+				unpollable = popAccountNames(profile)
 			} else if mode == "imap" {
 				if lErr != nil {
-					return "", fmt.Errorf("%w: %v", errWaitSearchFailed, lErr)
+					return nil, lErr
 				}
-				return "", fmt.Errorf("%w: no IMAP servers configured in profile %s", errWaitSearchFailed, profile.Name)
+				return nil, fmt.Errorf("no IMAP servers configured in profile %s", profile.Name)
 			}
 		}
 	}
 
-	if len(sendAccts) > 0 {
-		return waitForCode(ctx, func(pollCtx context.Context) ([]MailSummary, error) {
-			return pollIMAPAccounts(pollCtx, sendAccts, opts, pollIMAPForCode)
-		}, opts)
+	if len(sendAccts) == 0 {
+		return []waitSource{a.localWaitSource(profile, acctScope, opts)}, nil
 	}
-
-	return waitForCode(ctx, func(ctx context.Context) ([]MailSummary, error) {
-		return a.pollLocalForCode(ctx, profile, acctScope, opts)
-	}, opts)
-}
-
-func (a *App) pollLocalForCode(ctx context.Context, profile Profile, acctScope accountScope, opts waitCodeOptions) ([]MailSummary, error) {
-	store, err := openStore()
-	if err != nil {
-		return nil, fmt.Errorf("%w: open store: %v", errWaitSearchFailed, err)
+	var sources []waitSource
+	for _, sa := range sendAccts {
+		sources = append(sources, imapWaitSource(sa, opts))
 	}
-	defer store.Close()
-
-	boxes, err := a.listMailboxes(profile)
-	if err != nil {
-		return nil, fmt.Errorf("%w: list mailboxes: %v", errWaitSearchFailed, err)
+	for _, name := range unpollable {
+		sources = append(sources, waitSource{name: name, round: func(_ context.Context, r *waitReporter) {
+			r.sourceFailed(errors.New("POP3 account, which cannot be polled (--mode local searches the local store)"))
+		}})
 	}
-	inScope := boxesInScope(boxes, acctScope)
-	if opts.Folder != "" {
-		var filtered []Mailbox
-		needle := strings.ToLower(opts.Folder)
-		for _, b := range inScope {
-			if strings.Contains(strings.ToLower(b.Name), needle) {
-				filtered = append(filtered, b)
-			}
-		}
-		inScope = filtered
-	}
-	if len(inScope) == 0 {
-		return nil, fmt.Errorf("%w: no folders in scope", errWaitSearchFailed)
-	}
-
-	if !mailClientRunningFn(profile) {
-		return nil, fmt.Errorf("%w: no running mail client for profile %s; local store cannot receive new mail during wait (use --mode imap for direct server polling)", errWaitStale, profile.Name)
-	}
-
-	stale, _, fpErr := folderStates(ctx, store, profile, inScope)
-	if fpErr != nil {
-		return nil, fmt.Errorf("%w: read fingerprints: %v", errWaitSearchFailed, fpErr)
-	}
-	if len(stale) > 0 {
-		if ingErr := a.ingestProfile(ctx, store, profile, ingestOptions{accountEmail: acctScope.MatchedAddress}); ingErr != nil {
-			return nil, fmt.Errorf("%w: ingest failed: %v", errWaitSearchFailed, ingErr)
-		}
-	}
-
-	hits, err := store.Search(ctx, queryOptions{
-		query:          opts.Query,
-		sender:         opts.From,
-		recipient:      opts.To,
-		folderPrefixes: acctScope.RelDirs,
-		folderLike:     opts.Folder,
-		since:          opts.Since,
-		limit:          20,
-		profile:        profile.Name,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
-	}
-	if len(hits) > 0 {
-		_ = a.hydrateMessages(profile, hits, 4000, true, false)
-	}
-	return hits, nil
-}
-
-func pollIMAPForCode(ctx context.Context, account sendAccountConfig, mailboxes []string, opts waitCodeOptions) ([]MailSummary, error) {
-	imapClient, cleanup, err := openAccountIMAPContext(ctx, account)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
-	}
-	defer cleanup()
-
-	criteria := imap.NewSearchCriteria()
-	if !opts.Since.IsZero() {
-		// IMAP SINCE compares calendar dates only; subtract one day for timezone
-		// skew and filter precisely on opts.Since in Go below.
-		criteria.Since = opts.Since.Add(-24 * time.Hour)
-	}
-	if opts.To != "" {
-		criteria.Header = textproto.MIMEHeader{}
-		criteria.Header.Set("To", opts.To)
-	}
-	if opts.From != "" {
-		if criteria.Header == nil {
-			criteria.Header = textproto.MIMEHeader{}
-		}
-		criteria.Header.Set("From", opts.From)
-	}
-
-	var out []MailSummary
-	var lastErr error
-	searchedAny := false
-	for i, box := range mailboxes {
-		if err := ctx.Err(); err != nil {
-			if _, ok := findMatchingCode(out, opts); ok {
-				return out, nil
-			}
-			remaining := strings.Join(mailboxes[i:], ", ")
-			return nil, fmt.Errorf("%w: folders not searched (%s): %v", errWaitSearchFailed, remaining, err)
-		}
-		if _, err := imapClient.Select(box, true); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				if _, ok := findMatchingCode(out, opts); ok {
-					return out, nil
-				}
-				remaining := strings.Join(mailboxes[i:], ", ")
-				return nil, fmt.Errorf("%w: folders not searched (%s): %v", errWaitSearchFailed, remaining, ctxErr)
-			}
-			lastErr = err
-			continue
-		}
-		searchedAny = true
-		seqs, err := imapClient.Search(criteria)
-		if err != nil {
-			return nil, fmt.Errorf("%w: IMAP SEARCH %s: %v", errWaitSearchFailed, box, err)
-		}
-		if len(seqs) == 0 {
-			continue
-		}
-		// Fetch newest messages first, capped so a broad date window stays fast.
-		sort.Slice(seqs, func(i, j int) bool { return seqs[i] > seqs[j] })
-		if len(seqs) > 15 {
-			seqs = seqs[:15]
-		}
-		seqSet := new(imap.SeqSet)
-		for _, s := range seqs {
-			seqSet.AddNum(s)
-		}
-		section := &imap.BodySectionName{Peek: true}
-		ch := make(chan *imap.Message, len(seqs))
-		done := make(chan error, 1)
-		go func() {
-			done <- imapClient.Fetch(seqSet, []imap.FetchItem{section.FetchItem()}, ch)
-		}()
-		for msg := range ch {
-			bodyReader := msg.GetBody(section)
-			if bodyReader == nil {
-				continue
-			}
-			raw, rErr := io.ReadAll(io.LimitReader(bodyReader, maxMessageBytes))
-			if rErr != nil {
-				continue
-			}
-			summary, bodyText, pErr := parseMessageFull(strings.NewReader(string(raw)), box)
-			if pErr != nil {
-				continue
-			}
-			summary.Body = bodyText
-			out = append(out, summary)
-		}
-		if err := <-done; err != nil {
-			return nil, fmt.Errorf("%w: IMAP FETCH %s: %v", errWaitSearchFailed, box, err)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		if _, ok := findMatchingCode(out, opts); ok {
-			return out, nil
-		}
-		return nil, fmt.Errorf("%w: search interrupted before completion: %v", errWaitSearchFailed, err)
-	}
-	if !searchedAny && lastErr != nil {
-		return nil, fmt.Errorf("%w: IMAP SELECT: %v", errWaitSearchFailed, lastErr)
-	}
-	return out, nil
+	return sources, nil
 }

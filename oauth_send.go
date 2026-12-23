@@ -979,12 +979,47 @@ func dialIMAPContext(ctx context.Context, server serverConfig) (*client.Client, 
 	return imapClient, err
 }
 
+// idleConn bounds silence rather than the whole exchange: every read and write
+// must make progress within idle.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
+// Write also restarts the clock on a read already waiting for the reply.
+func (c idleConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
+	return c.Conn.Write(p)
+}
+
+// SetDeadline ignores the IMAP client clearing the deadline before a command.
+func (c idleConn) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		return nil
+	}
+	return c.Conn.SetDeadline(t)
+}
+
 func dialIMAPContextWithStop(ctx context.Context, server serverConfig) (*client.Client, func(), error) {
+	return dialIMAPIdle(ctx, server, 0)
+}
+
+// dialIMAPIdle connects with the connection closed when ctx ends, until the
+// returned stop is called. A non-zero idle also limits silence from the server.
+func dialIMAPIdle(ctx context.Context, server serverConfig, idle time.Duration) (*client.Client, func(), error) {
 	addr := net.JoinHostPort(server.Hostname, strconv.Itoa(server.Port))
-	dialer := &net.Dialer{}
+	dialer := &net.Dialer{Timeout: idle}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, nil, err
+	}
+	if idle > 0 {
+		conn = idleConn{Conn: conn, idle: idle}
 	}
 	unregister := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
