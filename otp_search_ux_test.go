@@ -196,3 +196,51 @@ func TestSQLiteDateWindowSearchAndRecipientFilter(t *testing.T) {
 		t.Fatalf("expected 2 prefix hits in window, got %d", len(hits))
 	}
 }
+
+func TestSQLiteDateWindowMatchesDiacritics(t *testing.T) {
+	dir := t.TempDir()
+	store, err := openSQLiteStore(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("openSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	msgs := []MailSummary{
+		{
+			Profile:   "p1",
+			MessageID: "<accent1@example.test>",
+			Folder:    "INBOX",
+			Subject:   "Updated r\u00e9sum\u00e9 attached",
+			From:      "hr@example.test",
+			Snippet:   "See attached r\u00e9sum\u00e9",
+			Search:    "Updated r\u00e9sum\u00e9 attached",
+			When:      now.Add(-1 * time.Hour),
+			Date:      now.Add(-1 * time.Hour).Format(time.RFC3339),
+			Account:   "alice@example.test",
+		},
+	}
+	if err := store.Upsert(context.Background(), msgs); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	hitsNoSince, err := store.Search(context.Background(), queryOptions{
+		profile: "p1",
+		query:   "resume",
+		limit:   5,
+	})
+	if err != nil {
+		t.Fatalf("Search without since: %v", err)
+	}
+	hitsWithSince, err := store.Search(context.Background(), queryOptions{
+		profile: "p1",
+		query:   "resume",
+		since:   now.Add(-24 * time.Hour),
+		limit:   5,
+	})
+	if err != nil {
+		t.Fatalf("Search with since: %v", err)
+	}
+	if len(hitsNoSince) != 1 || len(hitsWithSince) != 1 {
+		t.Fatalf("diacritic mismatch: without since=%d, with since=%d", len(hitsNoSince), len(hitsWithSince))
+	}
+}

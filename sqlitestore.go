@@ -8,10 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
 	_ "modernc.org/sqlite"
 )
 
@@ -338,7 +339,6 @@ FROM tb_messages m
 	return out, rows.Err()
 }
 
-
 // searchDateWindow uses tb_messages_when_idx to bound a keyword search when the
 // requested --since/--till window holds at most dateWindowFastScanLimit rows.
 func (s *sqliteStore) searchDateWindow(ctx context.Context, q queryOptions, matchExpr string) ([]MailSummary, bool, error) {
@@ -447,8 +447,20 @@ type ftsMatchClauses struct {
 	terms []ftsTerm
 }
 
+func stripDiacriticsLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range norm.NFD.String(s) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
 func tokenizeUnicode61(s string) []string {
-	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+	return strings.FieldsFunc(stripDiacriticsLower(s), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 }

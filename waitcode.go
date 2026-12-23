@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/textproto"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -42,8 +43,10 @@ type waitCodeOptions struct {
 }
 
 var (
-	contextualOTPRe = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b[^A-Za-z0-9\r\n]{0,24}(?:is\s*[:=]?\s*)?([A-Za-z0-9]{4,10})\b`)
-	standaloneOTPRe = regexp.MustCompile(`\b(\d{6,8})\b`)
+	contextualOTPRe  = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b[^A-Za-z0-9\r\n]{0,24}(?:is\s*[:=]?\s*)?([A-Za-z0-9]{4,10})\b`)
+	codeKeywordRe    = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b`)
+	standaloneLineRe = regexp.MustCompile(`^\s*(\d{4,8})\s*$`)
+	standaloneOTPRe  = regexp.MustCompile(`\b(\d{6,8})\b`)
 )
 
 func hasDigit(s string) bool {
@@ -73,6 +76,23 @@ func extractOTPCode(subject, body string, custom *regexp.Regexp) (string, bool) 
 		for _, m := range contextualOTPRe.FindAllStringSubmatch(src, -1) {
 			if len(m) > 1 && hasDigit(m[1]) {
 				return strings.TrimSpace(m[1]), true
+			}
+		}
+	}
+	for _, src := range []string{subject, body} {
+		lines := strings.Split(src, "\n")
+		for i := 0; i < len(lines); i++ {
+			if !codeKeywordRe.MatchString(lines[i]) {
+				continue
+			}
+			for j := i + 1; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == "" {
+					continue
+				}
+				if m := standaloneLineRe.FindStringSubmatch(lines[j]); len(m) > 1 {
+					return strings.TrimSpace(m[1]), true
+				}
+				break
 			}
 		}
 	}
@@ -180,19 +200,23 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 				return code, nil
 			}
 		}
+		timeoutErr := errWaitTimeout
+		if !opts.Since.IsZero() {
+			timeoutErr = fmt.Errorf("%w (since %s)", errWaitTimeout, opts.Since.Format(time.RFC3339))
+		}
 		if time.Now().After(deadline) {
-			return "", errWaitTimeout
+			return "", timeoutErr
 		}
 		wait := interval
 		if rem := time.Until(deadline); rem < wait {
 			wait = rem
 		}
 		if wait <= 0 {
-			return "", errWaitTimeout
+			return "", timeoutErr
 		}
 		select {
 		case <-ctx.Done():
-			return "", errWaitTimeout
+			return "", timeoutErr
 		case <-time.After(wait):
 		}
 	}
@@ -223,7 +247,7 @@ func runWaitCodeCLI(app *App, args []string) error {
 		recip = acct
 	}
 	if recip == "" && strings.TrimSpace(*from) == "" && strings.TrimSpace(*query) == "" {
-		return fmt.Errorf("specify at least one of --account, --to, --from, or --query")
+		return fmt.Errorf("%w: specify at least one of --account, --to, --from, or --query", errWaitSearchFailed)
 	}
 
 	now := time.Now()
@@ -231,7 +255,7 @@ func runWaitCodeCLI(app *App, args []string) error {
 	if strings.TrimSpace(*since) != "" {
 		t, err := parseTimeSpec(*since, now)
 		if err != nil {
-			return fmt.Errorf("--since: %w", err)
+			return fmt.Errorf("%w: --since: %v", errWaitSearchFailed, err)
 		}
 		sinceTime = t
 	}
@@ -240,7 +264,7 @@ func runWaitCodeCLI(app *App, args []string) error {
 	if strings.TrimSpace(*codeRegex) != "" {
 		compiled, err := regexp.Compile(*codeRegex)
 		if err != nil {
-			return fmt.Errorf("--code-regex: %w", err)
+			return fmt.Errorf("%w: --code-regex: %v", errWaitSearchFailed, err)
 		}
 		re = compiled
 	}
@@ -266,14 +290,60 @@ func runWaitCodeCLI(app *App, args []string) error {
 	return nil
 }
 
+func listIMAPAccounts(profile Profile) ([]sendAccountConfig, error) {
+	prefsPath := filepath.Join(profile.AbsolutePath, "prefs.js")
+	prefs, err := parsePrefs(prefsPath)
+	if err != nil {
+		return nil, fmt.Errorf("read prefs: %w", err)
+	}
+	accountIDs := splitCSV(prefs["mail.accountmanager.accounts"])
+	if len(accountIDs) == 0 {
+		return nil, fmt.Errorf("no configured accounts in %s", prefsPath)
+	}
+	var out []sendAccountConfig
+	seen := map[string]bool{}
+	for _, accountID := range accountIDs {
+		serverID := strings.TrimSpace(prefs[fmt.Sprintf("mail.account.%s.server", accountID)])
+		if serverID == "" {
+			continue
+		}
+		incoming := buildServerConfig(prefs, "mail.server", serverID)
+		if incoming.Hostname == "" {
+			continue
+		}
+		if incoming.Port == 0 {
+			incoming.Port = defaultPort(incoming.Hostname, true)
+		}
+		key := strings.ToLower(fmt.Sprintf("%s:%d:%s", incoming.Hostname, incoming.Port, incoming.Username))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		var identity identityConfig
+		if ids := splitCSV(prefs[fmt.Sprintf("mail.account.%s.identities", accountID)]); len(ids) > 0 {
+			id := strings.TrimSpace(ids[0])
+			identity = identityConfig{
+				ID:    id,
+				Email: strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.useremail", id)]),
+			}
+		}
+		out = append(out, sendAccountConfig{
+			Profile:  profile,
+			Identity: identity,
+			Incoming: incoming,
+		})
+	}
+	return out, nil
+}
+
 func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error) {
 	profile, err := a.resolveProfile(opts.Profile)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
 	}
 	acctScope, err := resolveAccountScope(profile, opts.Account)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
 	}
 	mode := opts.Mode
 	if mode == "" {
@@ -282,34 +352,52 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 	switch mode {
 	case "auto", "imap", "local":
 	default:
-		return "", fmt.Errorf("unknown --mode %q (use auto, imap, or local)", mode)
+		return "", fmt.Errorf("%w: unknown --mode %q (use auto, imap, or local)", errWaitSearchFailed, mode)
 	}
 
-	useIMAP := false
-	var sendAcct sendAccountConfig
+	var sendAccts []sendAccountConfig
 	if mode == "imap" || mode == "auto" {
 		lookup := acctScope.Label
 		if lookup == "" {
 			lookup = stripPlusAddress(opts.To)
 		}
-		if sa, sErr := resolveSendAccount(profile, lookup); sErr == nil && sa.Incoming.Hostname != "" {
-			sendAcct = sa
-			useIMAP = true
-		} else if mode == "imap" {
-			if sErr != nil {
-				return "", fmt.Errorf("%w: %v", errWaitSearchFailed, sErr)
+		if lookup != "" {
+			if sa, sErr := resolveSendAccount(profile, lookup); sErr == nil && sa.Incoming.Hostname != "" {
+				sendAccts = []sendAccountConfig{sa}
+			} else if mode == "imap" {
+				if sErr != nil {
+					return "", fmt.Errorf("%w: %v", errWaitSearchFailed, sErr)
+				}
+				return "", fmt.Errorf("%w: no IMAP server configured for account %s", errWaitSearchFailed, lookup)
 			}
-			return "", fmt.Errorf("%w: no IMAP server configured for account %s", errWaitSearchFailed, lookup)
+		} else {
+			accts, lErr := listIMAPAccounts(profile)
+			if lErr == nil && len(accts) > 0 {
+				sendAccts = accts
+			} else if mode == "imap" {
+				if lErr != nil {
+					return "", fmt.Errorf("%w: %v", errWaitSearchFailed, lErr)
+				}
+				return "", fmt.Errorf("%w: no IMAP servers configured in profile %s", errWaitSearchFailed, profile.Name)
+			}
 		}
 	}
 
-	if useIMAP {
-		mailboxes := defaultAuthcheckMailboxes(sendAcct)
-		if opts.Folder != "" {
-			mailboxes = []string{opts.Folder}
-		}
+	if len(sendAccts) > 0 {
 		return waitForCode(ctx, func(context.Context) ([]MailSummary, error) {
-			return pollIMAPForCode(sendAcct, mailboxes, opts)
+			var all []MailSummary
+			for _, sa := range sendAccts {
+				mailboxes := defaultAuthcheckMailboxes(sa)
+				if opts.Folder != "" {
+					mailboxes = []string{opts.Folder}
+				}
+				msgs, pErr := pollIMAPForCode(sa, mailboxes, opts)
+				if pErr != nil {
+					return nil, pErr
+				}
+				all = append(all, msgs...)
+			}
+			return all, nil
 		}, opts)
 	}
 
@@ -344,14 +432,8 @@ func (a *App) pollLocalForCode(ctx context.Context, profile Profile, acctScope a
 		return nil, fmt.Errorf("%w: no folders in scope", errWaitSearchFailed)
 	}
 
-	serverFresh := mailClientRunningFn(profile)
-	if !serverFresh {
-		if age, ok := lastSyncAge(ctx, store, profile); ok && autoRefreshWindow() > 0 && age <= autoRefreshWindow() {
-			serverFresh = true
-		}
-	}
-	if !serverFresh {
-		return nil, fmt.Errorf("%w: no running mail client and no recent sync for profile %s (use --mode imap for direct server polling)", errWaitStale, profile.Name)
+	if !mailClientRunningFn(profile) {
+		return nil, fmt.Errorf("%w: no running mail client for profile %s; local store cannot receive new mail during wait (use --mode imap for direct server polling)", errWaitStale, profile.Name)
 	}
 
 	stale, _, fpErr := folderStates(ctx, store, profile, inScope)

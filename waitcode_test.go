@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,6 +54,20 @@ func TestExtractOTPCode(t *testing.T) {
 			body:    "KEY=[AB-12-CD]",
 			custom:  `KEY=\[([A-Z0-9-]+)\]`,
 			want:    "AB-12-CD",
+			wantOK:  true,
+		},
+		{
+			name:    "html style and script ignored",
+			subject: "Sign in",
+			body:    htmlToText(`<html><head><style>body { color:#333333; background:#111111; }</style><script>var n = 999999;</script></head><body><p>Use the code below to sign in:</p><p>482913</p></body></html>`),
+			want:    "482913",
+			wantOK:  true,
+		},
+		{
+			name:    "four digit code on later line",
+			subject: "Verify your account",
+			body:    "Here is your 4-digit code to continue:\n\n4829\n\nExpires soon.",
+			want:    "4829",
 			wantOK:  true,
 		},
 		{
@@ -156,5 +173,104 @@ func TestWaitForCodeTimeout(t *testing.T) {
 	}, waitCodeOptions{Timeout: 40 * time.Millisecond, Interval: 10 * time.Millisecond})
 	if !errors.Is(err, errWaitTimeout) {
 		t.Fatalf("expected errWaitTimeout, got %v", err)
+	}
+}
+
+func TestWaitForCodeTimeoutIncludesSince(t *testing.T) {
+	cutoff := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	_, err := waitForCode(context.Background(), func(context.Context) ([]MailSummary, error) {
+		return nil, nil
+	}, waitCodeOptions{Since: cutoff, Timeout: 30 * time.Millisecond, Interval: 10 * time.Millisecond})
+	if !errors.Is(err, errWaitTimeout) {
+		t.Fatalf("expected errWaitTimeout, got %v", err)
+	}
+	if !strings.Contains(err.Error(), cutoff.Format(time.RFC3339)) {
+		t.Fatalf("expected timeout error to include cutoff %s, got %v", cutoff.Format(time.RFC3339), err)
+	}
+}
+
+func TestWaitCodeValidationErrorsWrapSearchFailed(t *testing.T) {
+	app := &App{}
+	if err := runWaitCodeCLI(app, nil); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("no filters: expected errWaitSearchFailed, got %v", err)
+	}
+	if err := runWaitCodeCLI(app, []string{"--from", "a@example.test", "--since", "10minutes"}); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bad --since: expected errWaitSearchFailed, got %v", err)
+	}
+	if err := runWaitCodeCLI(app, []string{"--from", "a@example.test", "--code-regex", "["}); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bad --code-regex: expected errWaitSearchFailed, got %v", err)
+	}
+	dir := t.TempDir()
+	profile := Profile{Name: "p1", AbsolutePath: dir}
+	_, err := app.waitCode(context.Background(), waitCodeOptions{
+		Profile: profile.AbsolutePath,
+		From:    "a@example.test",
+		Mode:    "bogus",
+	})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bogus --mode: expected errWaitSearchFailed, got %v", err)
+	}
+}
+
+func TestListIMAPAccountsMultiple(t *testing.T) {
+	dir := t.TempDir()
+	prefs := `user_pref("mail.accountmanager.accounts", "account1,account2,account3");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.identity.id1.useremail", "alice@example.test");
+user_pref("mail.server.server1.hostname", "imap1.example.test");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.userName", "alice");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.account.account2.identities", "id2");
+user_pref("mail.identity.id2.useremail", "bob@example.test");
+user_pref("mail.server.server2.hostname", "imap2.example.test");
+user_pref("mail.server.server2.port", 993);
+user_pref("mail.server.server2.userName", "bob");
+user_pref("mail.account.account3.server", "server1");
+`
+	if err := os.WriteFile(filepath.Join(dir, "prefs.js"), []byte(prefs), 0o600); err != nil {
+		t.Fatalf("write prefs: %v", err)
+	}
+	accts, err := listIMAPAccounts(Profile{Name: "p1", AbsolutePath: dir})
+	if err != nil {
+		t.Fatalf("listIMAPAccounts: %v", err)
+	}
+	if len(accts) != 2 {
+		t.Fatalf("expected 2 deduplicated IMAP accounts, got %d", len(accts))
+	}
+	if accts[0].Incoming.Hostname != "imap1.example.test" || accts[1].Incoming.Hostname != "imap2.example.test" {
+		t.Fatalf("unexpected accounts: %+v", accts)
+	}
+}
+
+func TestPollLocalForCodeRejectsStoppedClient(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", dir)
+	profileDir := filepath.Join(dir, "profile")
+	imapDir := filepath.Join(profileDir, "ImapMail", "imap.example.test")
+	if err := os.MkdirAll(imapDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(imapDir, "INBOX"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write INBOX: %v", err)
+	}
+	store, err := openStore()
+	if err != nil {
+		t.Fatalf("openStore: %v", err)
+	}
+	recordSync(context.Background(), store, Profile{Name: "p1", AbsolutePath: profileDir})
+	store.Close()
+
+	orig := mailClientRunningFn
+	mailClientRunningFn = func(Profile) bool { return false }
+	defer func() { mailClientRunningFn = orig }()
+
+	app := &App{}
+	_, err = app.pollLocalForCode(context.Background(), Profile{Name: "p1", AbsolutePath: profileDir}, accountScope{}, waitCodeOptions{
+		From: "auth@example.test",
+	})
+	if !errors.Is(err, errWaitStale) {
+		t.Fatalf("expected errWaitStale when mail client is not running, got %v", err)
 	}
 }

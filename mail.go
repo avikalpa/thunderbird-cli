@@ -576,11 +576,8 @@ func mailMain(args []string) {
 				fmt.Fprintf(os.Stderr, "wait-code: %v\n", err)
 				os.Exit(1)
 			}
-			if errors.Is(err, errWaitSearchFailed) || errors.Is(err, errWaitStale) {
-				fmt.Fprintf(os.Stderr, "wait-code: %v\n", err)
-				os.Exit(2)
-			}
-			log.Fatalf("wait-code: %v", err)
+			fmt.Fprintf(os.Stderr, "wait-code: %v\n", err)
+			os.Exit(2)
 		}
 	case "show":
 		cmd := flag.NewFlagSet("show", flag.ExitOnError)
@@ -1343,7 +1340,11 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 			})
 			if fallbackErr == nil && len(fallbackHits) > 0 {
 				fmt.Println("No matches in the requested date range.")
-				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
+				scope := "outside the date filter"
+				if !since.IsZero() {
+					scope = "in the 90 days before --since (or after)"
+				}
+				fmt.Printf("Found %d matching message(s) %s. Newest match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
 				for _, w := range warnings {
 					fmt.Println(w)
@@ -3675,15 +3676,38 @@ func convertCharset(body []byte, cs string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxPartBytes))
 }
 
+func isSkippedHTMLTag(name string) bool {
+	switch strings.ToLower(name) {
+	case "style", "script":
+		return true
+	}
+	return false
+}
+
 func htmlToText(htmlBody string) string {
 	z := html.NewTokenizer(strings.NewReader(htmlBody))
 	var b strings.Builder
+	skipDepth := 0
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
 			break
 		}
-		if tt == html.TextToken {
+		switch tt {
+		case html.StartTagToken:
+			tn, _ := z.TagName()
+			if isSkippedHTMLTag(string(tn)) {
+				skipDepth++
+			}
+		case html.EndTagToken:
+			tn, _ := z.TagName()
+			if isSkippedHTMLTag(string(tn)) && skipDepth > 0 {
+				skipDepth--
+			}
+		case html.TextToken:
+			if skipDepth > 0 {
+				continue
+			}
 			t := strings.TrimSpace(string(z.Text()))
 			if t != "" {
 				if b.Len() > 0 {
