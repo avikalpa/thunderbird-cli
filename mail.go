@@ -1331,8 +1331,8 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 	}
 	if len(hits) == 0 {
 		if !since.IsZero() || !till.IsZero() {
-			// Keep the outside-window hint bounded by the date index so an
-			// empty --since search never triggers a full FTS5 table scan.
+			// With --since, keep the outside-window hint near the window: the
+			// 90 days before it, or anything after.
 			var fbSince time.Time
 			if !since.IsZero() {
 				fbSince = since.Add(-90 * 24 * time.Hour)
@@ -1352,7 +1352,7 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 				if !since.IsZero() {
 					scope = "in the 90 days before --since (or after)"
 				}
-				fmt.Printf("Found %d matching message(s) %s. Newest match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
+				fmt.Printf("Found %d matching message(s) %s. Best match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
 				for _, w := range warnings {
 					fmt.Println(w)

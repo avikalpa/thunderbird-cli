@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -136,6 +137,57 @@ func TestSQLiteSearchDrivesFromFullTextIndex(t *testing.T) {
 		rows.Close()
 		if len(plan) < 2 || !strings.HasPrefix(plan[0], "SCAN fts ") || !strings.HasPrefix(plan[1], "SEARCH m USING INTEGER PRIMARY KEY") {
 			t.Errorf("%s: full-text index is not the outer loop:\n%s", name, strings.Join(plan, "\n"))
+		}
+	}
+}
+
+// A date window narrows what matches. It must not change how matches are
+// ranked: the cap applies to the best matches, not to the newest ones.
+func TestSQLiteSearchRanksBeforeCappingInDateWindow(t *testing.T) {
+	t.Parallel()
+
+	store, err := openSQLiteStore(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatalf("openSQLiteStore(): %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	msg := func(id, subject, body string, age time.Duration) MailSummary {
+		return MailSummary{
+			Profile: "p1", MessageID: id, Folder: "INBOX", From: "bob@example.test",
+			Subject: subject, Snippet: body, Search: body,
+			When: now.Add(-age), Date: now.Add(-age).Format(time.RFC3339),
+		}
+	}
+	filler := strings.Repeat("weekly notes about other things ", 40)
+	msgs := []MailSummary{
+		msg("<strong@example.test>", "Invoice invoice", "invoice invoice invoice", 48*time.Hour),
+		msg("<outside@example.test>", "Invoice invoice", "invoice invoice invoice", 90*24*time.Hour),
+	}
+	for i := 0; i < 5; i++ {
+		msgs = append(msgs, msg(fmt.Sprintf("<weak%d@example.test>", i), "Notes", filler+"invoice", time.Duration(i+1)*time.Hour))
+	}
+	if err := store.Upsert(context.Background(), msgs); err != nil {
+		t.Fatalf("Upsert(): %v", err)
+	}
+
+	since, till := now.Add(-30*24*time.Hour), now
+	for name, q := range map[string]queryOptions{
+		"since": {since: since},
+		"till":  {since: since, till: till},
+	} {
+		q.profile, q.query, q.limit = "p1", "invoice", 3
+		hits, err := store.Search(context.Background(), q)
+		if err != nil {
+			t.Fatalf("%s: Search(): %v", name, err)
+		}
+		if len(hits) != 3 || hits[0].MessageID != "<strong@example.test>" {
+			var ids []string
+			for _, h := range hits {
+				ids = append(ids, h.MessageID)
+			}
+			t.Errorf("%s: want the strongest match first of 3, got %v", name, ids)
 		}
 	}
 }

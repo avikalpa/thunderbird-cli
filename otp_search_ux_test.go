@@ -182,7 +182,7 @@ func TestSQLiteDateWindowSearchAndRecipientFilter(t *testing.T) {
 		t.Fatalf("unexpected hits: %+v", hits)
 	}
 
-	// Prefix expression via date-window fast path
+	// Prefix expression inside a date window
 	hits, err = store.Search(context.Background(), queryOptions{
 		profile: "p1",
 		ftsExpr: ftsExpression("acm sign", "AND", true),

@@ -28,11 +28,6 @@ This file is the second product surface after the README. It should tell a serio
   store. The command ends at about `--timeout` even against a server that stops
   answering, and a code it has already read is printed whatever fails later.
   `tb wait-code --from noreply@example.test --timeout 90s`
-- **Date-bounded SQLite search (`--since` / `--till`).** Keyword searches with
-  a date window of up to 5,000 messages now scan through the
-  `(profile, when_ts DESC)` index instead of evaluating full FTS5 posting lists
-  in pure-Go SQLite, turning narrow phrase queries with common words from
-  minutes into milliseconds.
 - **Keyword search answers in about a second on a large index.** The SQLite
   planner could walk every indexed message and rerun the full-text match for
   each one; the search now always starts from the full-text index. On an index
