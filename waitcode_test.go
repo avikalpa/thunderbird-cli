@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -512,12 +517,212 @@ func TestWaitForCodeNeverPollsWithExpiredContext(t *testing.T) {
 		t.Fatal("expected at least one poll")
 	}
 
-	// Poll that blocks until its context hits the overall wait deadline must report timeout, not search failed.
+	// Poll that blocks until the overall wait deadline with no completed full poll must report search failed.
 	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
 		<-pollCtx.Done()
 		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, pollCtx.Err())
 	}, waitCodeOptions{Timeout: 40 * time.Millisecond, Interval: 10 * time.Millisecond})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("expected errWaitSearchFailed when no poll completed before deadline, got %v", err)
+	}
+
+	// If one full poll already completed, a later poll cut off by the wait deadline reports timeout.
+	pollNum := 0
+	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		pollNum++
+		if pollNum == 1 {
+			return nil, nil
+		}
+		<-pollCtx.Done()
+		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, pollCtx.Err())
+	}, waitCodeOptions{Timeout: 55 * time.Millisecond, Interval: 10 * time.Millisecond})
 	if !errors.Is(err, errWaitTimeout) {
-		t.Fatalf("expected errWaitTimeout when poll hits wait deadline, got %v", err)
+		t.Fatalf("expected errWaitTimeout after an earlier complete poll, got %v", err)
+	}
+
+	// One healthy account and one hung account hitting the wait deadline must exit with errWaitSearchFailed naming the hung account.
+	good := sendAccountConfig{Identity: identityConfig{Email: "good@example.test"}}
+	hung := sendAccountConfig{Identity: identityConfig{Email: "hung@example.test"}}
+	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		return pollIMAPAccounts(pollCtx, []sendAccountConfig{good, hung}, waitCodeOptions{}, func(ctx context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+			if acct.Identity.Email == "hung@example.test" {
+				<-ctx.Done()
+				return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, ctx.Err())
+			}
+			return nil, nil
+		})
+	}, waitCodeOptions{Timeout: 50 * time.Millisecond, Interval: 10 * time.Millisecond})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("expected errWaitSearchFailed when hung account never finished, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "hung@example.test") {
+		t.Fatalf("expected error to name hung@example.test, got %v", err)
+	}
+}
+
+func TestDialIMAPContextStopsSilentServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Stay completely silent (no IMAP greeting) until the client disconnects.
+		buf := make([]byte, 1)
+		_, _ = conn.Read(buf)
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	server := serverConfig{
+		Hostname:   host,
+		Port:       port,
+		SocketType: socketTypePlain,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, stop, err := dialIMAPContextWithStop(ctx, server)
+	elapsed := time.Since(start)
+	if stop != nil {
+		stop()
+	}
+	if err == nil {
+		t.Fatal("expected error from silent IMAP server")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("dialIMAPContextWithStop hung past context deadline: %v", elapsed)
+	}
+	<-done
+}
+
+func TestRefreshAccessTokenContextTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	orig := providerConfigs["test-silent"]
+	providerConfigs["test-silent"] = oauthProviderConfig{
+		Name:          "test-silent",
+		TokenEndpoint: srv.URL,
+		ClientID:      "client-id",
+	}
+	defer func() {
+		if orig.Name == "" {
+			delete(providerConfigs, "test-silent")
+		} else {
+			providerConfigs["test-silent"] = orig
+		}
+	}()
+
+	acct := sendAccountConfig{
+		Incoming: serverConfig{Issuer: "test-silent"},
+		Identity: identityConfig{Email: "user@example.test"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := refreshAccessTokenContext(ctx, acct, "dummy-refresh")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from silent token endpoint")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("refreshAccessTokenContext hung past context deadline: %v", elapsed)
+	}
+}
+
+func TestPollIMAPForCodeReportsUnsearchedFoldersOnTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprint(conn, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			line := scanner.Text()
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			tag := fields[0]
+			cmd := strings.ToUpper(fields[1])
+			switch cmd {
+			case "CAPABILITY":
+				_, _ = fmt.Fprintf(conn, "* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n%s OK done\r\n", tag)
+			case "LOGIN":
+				_, _ = fmt.Fprintf(conn, "%s OK logged in\r\n", tag)
+			case "SELECT", "EXAMINE":
+				if strings.Contains(strings.ToUpper(line), "SPAM") {
+					// Stall forever on Spam so context expires after INBOX succeeded.
+					time.Sleep(5 * time.Second)
+					return
+				}
+				_, _ = fmt.Fprintf(conn, "* 0 EXISTS\r\n%s OK [READ-ONLY] selected\r\n", tag)
+			case "SEARCH":
+				_, _ = fmt.Fprintf(conn, "* SEARCH\r\n%s OK search done\r\n", tag)
+			case "LOGOUT":
+				_, _ = fmt.Fprintf(conn, "* BYE\r\n%s OK bye\r\n", tag)
+				return
+			default:
+				_, _ = fmt.Fprintf(conn, "%s OK\r\n", tag)
+			}
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	origLoader := loadAccountIMAPCredential
+	loadAccountIMAPCredential = func(_, _, _, _ string) (string, string, error) {
+		return "user@example.test", "secret", nil
+	}
+	defer func() { loadAccountIMAPCredential = origLoader }()
+
+	acct := sendAccountConfig{
+		Identity: identityConfig{Email: "user@example.test"},
+		Incoming: serverConfig{
+			Hostname:   host,
+			Port:       port,
+			Username:   "user@example.test",
+			SocketType: socketTypePlain,
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err = pollIMAPForCode(ctx, acct, []string{"INBOX", "Spam"}, waitCodeOptions{From: "sender@example.test"})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("expected errWaitSearchFailed when Spam folder was not searched, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "Spam") {
+		t.Fatalf("expected error to name unsearched folder Spam, got %v", err)
 	}
 }

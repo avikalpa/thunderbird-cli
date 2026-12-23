@@ -154,17 +154,28 @@ func openAccountIMAP(account sendAccountConfig) (*client.Client, func(), error) 
 	return openAccountIMAPContext(context.Background(), account)
 }
 
+var loadAccountIMAPCredential = loadStoredLoginCredential
+
 func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*client.Client, func(), error) {
-	imapClient, err := dialIMAPContext(ctx, account.Incoming)
+	imapClient, stop, err := dialIMAPContextWithStop(ctx, account.Incoming)
 	if err != nil {
 		addr := fmt.Sprintf("%s:%d", account.Incoming.Hostname, account.Incoming.Port)
 		return nil, nil, fmt.Errorf("connect IMAP %s: %w", addr, err)
 	}
-	if err := ctx.Err(); err != nil {
+	cleanup := func() {
+		if stop != nil {
+			stop()
+		}
+		if ctx.Err() != nil {
+			_ = imapClient.Terminate()
+			return
+		}
 		_ = imapClient.Logout()
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
 		return nil, nil, err
 	}
-	cleanup := func() { _ = imapClient.Logout() }
 	switch directSendProvider(account) {
 	case "google", "yahoo", "microsoft":
 		refreshToken, err := oauthRefreshToken(account)
@@ -172,7 +183,7 @@ func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*cl
 			cleanup()
 			return nil, nil, err
 		}
-		accessToken, err := refreshAccessToken(account, refreshToken)
+		accessToken, err := refreshAccessTokenContext(ctx, account, refreshToken)
 		if err != nil {
 			cleanup()
 			return nil, nil, err
@@ -185,7 +196,7 @@ func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*cl
 			return nil, nil, fmt.Errorf("IMAP auth for %s: %w", account.Incoming.Username, err)
 		}
 	default:
-		username, password, err := loadStoredLoginCredential(account.Profile.AbsolutePath, "imap", account.Incoming.Hostname, account.Incoming.Username)
+		username, password, err := loadAccountIMAPCredential(account.Profile.AbsolutePath, "imap", account.Incoming.Hostname, account.Incoming.Username)
 		if err != nil {
 			cleanup()
 			return nil, nil, err

@@ -283,10 +283,14 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 	if !opts.Since.IsZero() {
 		timeoutErr = fmt.Errorf("%w (since %s)", errWaitTimeout, opts.Since.Format(time.RFC3339))
 	}
+	completedFullPoll := false
 	var lastErr error
 	finish := func() (string, error) {
 		if lastErr != nil {
 			return "", lastErr
+		}
+		if !completedFullPoll {
+			return "", fmt.Errorf("%w: search did not finish across all accounts and folders before timeout", errWaitSearchFailed)
 		}
 		return "", timeoutErr
 	}
@@ -308,6 +312,16 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 				return "", err
 			}
 			if pollDeadlineHit {
+				if !completedFullPoll && lastErr == nil {
+					var retryErr retryablePollError
+					if errors.As(err, &retryErr) {
+						lastErr = retryErr.err
+					} else if errors.Is(err, errWaitSearchFailed) {
+						lastErr = err
+					} else {
+						lastErr = fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+					}
+				}
 				return finish()
 			}
 			var retryErr retryablePollError
@@ -320,6 +334,7 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 				return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
 			}
 		} else {
+			completedFullPoll = true
 			lastErr = nil
 			if code, ok := findMatchingCode(msgs, opts); ok {
 				return code, nil
@@ -619,14 +634,22 @@ func pollIMAPForCode(ctx context.Context, account sendAccountConfig, mailboxes [
 	var out []MailSummary
 	var lastErr error
 	searchedAny := false
-	for _, box := range mailboxes {
+	for i, box := range mailboxes {
 		if err := ctx.Err(); err != nil {
-			if !searchedAny {
-				return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+			if _, ok := findMatchingCode(out, opts); ok {
+				return out, nil
 			}
-			return out, nil
+			remaining := strings.Join(mailboxes[i:], ", ")
+			return nil, fmt.Errorf("%w: folders not searched (%s): %v", errWaitSearchFailed, remaining, err)
 		}
 		if _, err := imapClient.Select(box, true); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if _, ok := findMatchingCode(out, opts); ok {
+					return out, nil
+				}
+				remaining := strings.Join(mailboxes[i:], ", ")
+				return nil, fmt.Errorf("%w: folders not searched (%s): %v", errWaitSearchFailed, remaining, ctxErr)
+			}
 			lastErr = err
 			continue
 		}
@@ -672,6 +695,12 @@ func pollIMAPForCode(ctx context.Context, account sendAccountConfig, mailboxes [
 		if err := <-done; err != nil {
 			return nil, fmt.Errorf("%w: IMAP FETCH %s: %v", errWaitSearchFailed, box, err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		if _, ok := findMatchingCode(out, opts); ok {
+			return out, nil
+		}
+		return nil, fmt.Errorf("%w: search interrupted before completion: %v", errWaitSearchFailed, err)
 	}
 	if !searchedAny && lastErr != nil {
 		return nil, fmt.Errorf("%w: IMAP SELECT: %v", errWaitSearchFailed, lastErr)
