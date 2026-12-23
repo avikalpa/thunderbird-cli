@@ -6,6 +6,33 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
+  reply-to headers are now shown whenever present, so identifying who a sent
+  message went to no longer requires inspecting raw mbox files.
+- **Stale accounts are flagged in search results.** When a covered account's
+  mailbox files have not changed on disk in over 24 hours, `tb q` lists it in
+  `coverage.stale_accounts` with a note and `tb mail search` emits a warning,
+  so "No matches" is not read as "never sent".
+- **Plus-addresses in `--account` and `--to` recipient filter.** Passing
+  `--account name+tag@example.test` now resolves to the configured
+  `name@example.test` account instead of failing as unknown. Both `tb q` and
+  `tb mail search` now accept `--to <addr>` to filter on `To`/`Cc`.
+- **One-time sign-in code waiter (`tb wait-code` / `tb mail wait-code`).**
+  Polls IMAP directly when configured (or the local index with freshness
+  checks when `--mode local` is requested), filters by recipient, sender, and
+  `--since`, and prints only the extracted code. Exit `0` prints the code. Exit
+  `1` means every account and every existing folder in scope was searched and
+  nothing was failing at the deadline. Exit `2` names what was not searched: an
+  account that could not be reached, a folder that was refused or never
+  answered, a message that could not be read, a POP3 account, or a stale local
+  store. The command ends at about `--timeout` even against a server that stops
+  answering, and a code it has already read is printed whatever fails later.
+  `tb wait-code --from noreply@example.test --timeout 90s`
+- **Date-bounded SQLite search (`--since` / `--till`).** Keyword searches with
+  a date window of up to 5,000 messages now scan through the
+  `(profile, when_ts DESC)` index instead of evaluating full FTS5 posting lists
+  in pure-Go SQLite, turning narrow phrase queries with common words from
+  minutes into milliseconds.
 - **Keyword search answers in about a second on a large index.** The SQLite
   planner could walk every indexed message and rerun the full-text match for
   each one; the search now always starts from the full-text index. On an index

@@ -171,6 +171,9 @@ func (s *pgStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, er
 	if q.account != "" {
 		where = append(where, fmt.Sprintf("account = %s", arg(strings.ToLower(q.account))))
 	}
+	if q.recipient != "" {
+		where = append(where, fmt.Sprintf("coalesce(recipients,'') ILIKE '%%' || %s || '%%'", arg(q.recipient)))
+	}
 	if q.messageID != "" {
 		where = append(where, fmt.Sprintf("message_id = %s", arg(q.messageID)))
 	}
@@ -236,8 +239,9 @@ type queryOptions struct {
 	ftsExpr string
 	// sender narrows by From address; "who sent me X" is a top query shape and
 	// should not depend on the full-text index happening to hit that field.
-	sender  string
-	account string
+	sender    string
+	recipient string
+	account   string
 	// folderPrefixes, when set, restricts results to folders at or under any
 	// of these profile-relative directories. It is how an account filter is
 	// applied: by where the mail lives, which cannot drift, rather than by

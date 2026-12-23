@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -558,6 +559,10 @@ func loadLogins(profilePath string) (loginStore, error) {
 }
 
 func refreshAccessToken(account sendAccountConfig, refreshToken string) (string, error) {
+	return refreshAccessTokenContext(context.Background(), account, refreshToken)
+}
+
+func refreshAccessTokenContext(ctx context.Context, account sendAccountConfig, refreshToken string) (string, error) {
 	provider, ok := oauthConfigForAccount(account)
 	if !ok {
 		return "", fmt.Errorf("%w: %s", errDirectSendUnsupported, account.Identity.Email)
@@ -573,7 +578,12 @@ func refreshAccessToken(account sendAccountConfig, refreshToken string) (string,
 	if scope := oauthScopeForAccount(account); scope != "" {
 		form.Set("scope", scope)
 	}
-	resp, err := http.PostForm(provider.TokenEndpoint, form)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.TokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("build %s token request: %w", provider.Name, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("refresh %s token: %w", provider.Name, err)
 	}
@@ -961,22 +971,98 @@ func appendSentMessagePassword(account sendAccountConfig, username, password str
 }
 
 func dialIMAP(server serverConfig) (*client.Client, error) {
+	return dialIMAPContext(context.Background(), server)
+}
+
+func dialIMAPContext(ctx context.Context, server serverConfig) (*client.Client, error) {
+	imapClient, _, err := dialIMAPContextWithStop(ctx, server)
+	return imapClient, err
+}
+
+// idleConn bounds silence rather than the whole exchange: every read and write
+// must make progress within idle.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
+// Write also restarts the clock on a read already waiting for the reply.
+func (c idleConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
+	return c.Conn.Write(p)
+}
+
+// SetDeadline ignores the IMAP client clearing the deadline before a command.
+func (c idleConn) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		return nil
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func dialIMAPContextWithStop(ctx context.Context, server serverConfig) (*client.Client, func(), error) {
+	return dialIMAPIdle(ctx, server, 0)
+}
+
+// dialIMAPIdle connects with the connection closed when ctx ends, until the
+// returned stop is called. A non-zero idle also limits silence from the server.
+func dialIMAPIdle(ctx context.Context, server serverConfig, idle time.Duration) (*client.Client, func(), error) {
 	addr := net.JoinHostPort(server.Hostname, strconv.Itoa(server.Port))
+	dialer := &net.Dialer{Timeout: idle}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if idle > 0 {
+		conn = idleConn{Conn: conn, idle: idle}
+	}
+	unregister := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	stop := func() {
+		unregister()
+	}
+	abort := func() {
+		stop()
+		_ = conn.Close()
+	}
 	switch {
 	case server.SocketType == socketTypeStartTLS:
-		imapClient, err := client.Dial(addr)
+		imapClient, err := client.New(conn)
 		if err != nil {
-			return nil, err
+			abort()
+			return nil, nil, err
 		}
 		if err := imapClient.StartTLS(&tls.Config{ServerName: server.Hostname}); err != nil {
-			_ = imapClient.Logout()
-			return nil, err
+			abort()
+			return nil, nil, err
 		}
-		return imapClient, nil
+		return imapClient, stop, nil
 	case server.SocketType == socketTypePlain:
-		return client.Dial(addr)
+		imapClient, err := client.New(conn)
+		if err != nil {
+			abort()
+			return nil, nil, err
+		}
+		return imapClient, stop, nil
 	default:
-		return client.DialTLS(addr, &tls.Config{ServerName: server.Hostname})
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: server.Hostname})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			abort()
+			return nil, nil, err
+		}
+		imapClient, err := client.New(tlsConn)
+		if err != nil {
+			stop()
+			_ = tlsConn.Close()
+			return nil, nil, err
+		}
+		return imapClient, stop, nil
 	}
 }
 

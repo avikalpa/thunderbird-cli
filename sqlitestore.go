@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
 	_ "modernc.org/sqlite"
 )
 
@@ -228,10 +230,24 @@ ON CONFLICT(profile, message_id) DO UPDATE SET
 	return tx.Commit()
 }
 
+const dateWindowFastScanLimit = 5000
+
 func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, error) {
+	// The full-text match runs over whole posting lists before m.when_ts is
+	// applied, so a narrow query containing a common word ("your", "code") with
+	// --since can be slow even when only a few hundred messages fall inside the
+	// date window. When the window is small enough to fit comfortably in memory,
+	// scan via tb_messages_when_idx and match the query terms directly.
 	matchExpr := q.ftsExpr
 	if matchExpr == "" {
 		matchExpr = ftsQuery(q.query)
+	}
+	if matchExpr != "" && (!q.since.IsZero() || !q.till.IsZero()) {
+		if out, handled, err := s.searchDateWindow(ctx, q, matchExpr); err != nil {
+			return nil, err
+		} else if handled {
+			return out, nil
+		}
 	}
 	query, args := searchSQL(q, matchExpr)
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -287,6 +303,9 @@ func searchSQL(q queryOptions, matchExpr string) (string, []interface{}) {
 	if q.sender != "" {
 		where = append(where, fmt.Sprintf("LOWER(m.sender) LIKE '%%' || LOWER(%s) || '%%'", add(q.sender)))
 	}
+	if q.recipient != "" {
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(m.recipients,'')) LIKE '%%' || LOWER(%s) || '%%'", add(q.recipient)))
+	}
 	if q.messageID != "" {
 		where = append(where, fmt.Sprintf("m.message_id = %s", add(q.messageID)))
 	}
@@ -323,6 +342,258 @@ FROM ` + from + "\n"
 		query += fmt.Sprintf("LIMIT %d\n", q.limit)
 	}
 	return query, args
+}
+
+// searchDateWindow uses tb_messages_when_idx to bound a keyword search when the
+// requested --since/--till window holds at most dateWindowFastScanLimit rows.
+func (s *sqliteStore) searchDateWindow(ctx context.Context, q queryOptions, matchExpr string) ([]MailSummary, bool, error) {
+	clauses, ok := parseFTSMatchExpr(matchExpr)
+	if !ok {
+		return nil, false, nil
+	}
+	var (
+		where []string
+		args  []interface{}
+	)
+	add := func(v interface{}) string {
+		args = append(args, v)
+		return "?"
+	}
+	if q.profile != "" {
+		where = append(where, fmt.Sprintf("m.profile = %s", add(q.profile)))
+	}
+	if !q.since.IsZero() {
+		where = append(where, fmt.Sprintf("m.when_ts >= %s", add(q.since.UTC().Unix())))
+	}
+	if !q.till.IsZero() {
+		where = append(where, fmt.Sprintf("m.when_ts < %s", add(q.till.UTC().Unix())))
+	}
+	var count int64
+	countQuery := "SELECT COUNT(*) FROM tb_messages m WHERE " + strings.Join(where, " AND ")
+	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&count); err != nil {
+		return nil, false, nil
+	}
+	if count > dateWindowFastScanLimit {
+		return nil, false, nil
+	}
+	if count == 0 {
+		return nil, true, nil
+	}
+	if q.account != "" {
+		where = append(where, fmt.Sprintf("m.account = %s", add(strings.ToLower(q.account))))
+	}
+	if q.sender != "" {
+		where = append(where, fmt.Sprintf("LOWER(m.sender) LIKE '%%' || LOWER(%s) || '%%'", add(q.sender)))
+	}
+	if q.recipient != "" {
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(m.recipients,'')) LIKE '%%' || LOWER(%s) || '%%'", add(q.recipient)))
+	}
+	if q.messageID != "" {
+		where = append(where, fmt.Sprintf("m.message_id = %s", add(q.messageID)))
+	}
+	if len(q.folderPrefixes) > 0 {
+		var ors []string
+		for _, pfx := range q.folderPrefixes {
+			ors = append(ors, fmt.Sprintf("(m.folder = %s OR substr(m.folder, 1, %s) = %s)", add(pfx), add(utf8.RuneCountInString(pfx)+1), add(pfx+folderSep)))
+		}
+		where = append(where, "("+strings.Join(ors, " OR ")+")")
+	}
+	if q.folderLike != "" {
+		where = append(where, fmt.Sprintf("LOWER(m.folder) LIKE '%%' || LOWER(%s) || '%%'", add(q.folderLike)))
+	}
+	query := `
+SELECT m.profile, m.message_id, m.folder, m.subject, m.sender, m.snippet, m.search_text, m.when_ts, m.date_str, m.account,
+       COALESCE(m.recipients,''), COALESCE(m.list_id,''), COALESCE(m.in_reply_to,''),
+       COALESCE(m.references_hdr,''), COALESCE(m.reply_to,'')
+FROM tb_messages m
+WHERE ` + strings.Join(where, " AND ") + `
+ORDER BY m.when_ts DESC, m.date_str DESC
+`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []MailSummary
+	for rows.Next() {
+		var (
+			m        MailSummary
+			whenUnix int64
+		)
+		if err := rows.Scan(&m.Profile, &m.MessageID, &m.Folder, &m.Subject, &m.From, &m.Snippet, &m.Search, &whenUnix, &m.Date, &m.Account,
+			&m.Recipients, &m.ListID, &m.InReplyTo, &m.References, &m.ReplyTo); err != nil {
+			return nil, false, err
+		}
+		if whenUnix > 0 {
+			m.When = time.Unix(whenUnix, 0).UTC()
+		}
+		blob := m.Subject + " " + m.From + " " + m.Snippet + " " + m.Search
+		if !clauses.matches(blob) {
+			continue
+		}
+		out = append(out, m)
+		if q.limit > 0 && len(out) >= q.limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
+type ftsTerm struct {
+	tokens []string
+	prefix bool
+}
+
+type ftsMatchClauses struct {
+	isOr  bool
+	terms []ftsTerm
+}
+
+func stripDiacriticsLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range norm.NFD.String(s) {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+func tokenizeUnicode61(s string) []string {
+	return strings.FieldsFunc(stripDiacriticsLower(s), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+// parseFTSMatchExpr parses the AND/OR quoted-token expressions produced by
+// ftsExpression. Any expression outside that shape returns ok=false so the
+// caller falls back to SQLite FTS5.
+func parseFTSMatchExpr(expr string) (ftsMatchClauses, bool) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return ftsMatchClauses{}, false
+	}
+	var out ftsMatchClauses
+	i := 0
+	first := true
+	for i < len(expr) {
+		for i < len(expr) && unicode.IsSpace(rune(expr[i])) {
+			i++
+		}
+		if i >= len(expr) {
+			break
+		}
+		if !first {
+			switch {
+			case strings.HasPrefix(expr[i:], "AND ") || strings.HasPrefix(expr[i:], "AND\t"):
+				if out.isOr {
+					return ftsMatchClauses{}, false
+				}
+				i += 4
+			case strings.HasPrefix(expr[i:], "OR ") || strings.HasPrefix(expr[i:], "OR\t"):
+				if len(out.terms) > 1 && !out.isOr {
+					return ftsMatchClauses{}, false
+				}
+				out.isOr = true
+				i += 3
+			default:
+				return ftsMatchClauses{}, false
+			}
+			for i < len(expr) && unicode.IsSpace(rune(expr[i])) {
+				i++
+			}
+		}
+		if i >= len(expr) || expr[i] != '"' {
+			return ftsMatchClauses{}, false
+		}
+		i++
+		var sb strings.Builder
+		closed := false
+		for i < len(expr) {
+			if expr[i] == '"' {
+				if i+1 < len(expr) && expr[i+1] == '"' {
+					sb.WriteByte('"')
+					i += 2
+					continue
+				}
+				i++
+				closed = true
+				break
+			}
+			sb.WriteByte(expr[i])
+			i++
+		}
+		if !closed {
+			return ftsMatchClauses{}, false
+		}
+		prefix := false
+		if i < len(expr) && expr[i] == '*' {
+			prefix = true
+			i++
+		}
+		toks := tokenizeUnicode61(sb.String())
+		if len(toks) == 0 {
+			return ftsMatchClauses{}, false
+		}
+		out.terms = append(out.terms, ftsTerm{tokens: toks, prefix: prefix})
+		first = false
+	}
+	if len(out.terms) == 0 {
+		return ftsMatchClauses{}, false
+	}
+	return out, true
+}
+
+func (c ftsMatchClauses) matches(blob string) bool {
+	words := tokenizeUnicode61(blob)
+	if len(words) == 0 {
+		return false
+	}
+	termHit := func(t ftsTerm) bool {
+		n := len(t.tokens)
+		if n == 0 || n > len(words) {
+			return false
+		}
+		for start := 0; start <= len(words)-n; start++ {
+			ok := true
+			for j := 0; j < n; j++ {
+				w := words[start+j]
+				want := t.tokens[j]
+				if t.prefix && j == n-1 {
+					if !strings.HasPrefix(w, want) {
+						ok = false
+						break
+					}
+				} else if w != want {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		return false
+	}
+	if c.isOr {
+		for _, t := range c.terms {
+			if termHit(t) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, t := range c.terms {
+		if !termHit(t) {
+			return false
+		}
+	}
+	return true
 }
 
 func ftsQuery(q string) string {

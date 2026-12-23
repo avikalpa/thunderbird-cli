@@ -57,8 +57,20 @@ type coverageJSON struct {
 	// server: "mail client running", "synced", "skipped (--no-refresh)", or
 	// "failed: ...".
 	ServerSync string `json:"server_sync"`
+	// StaleAccounts lists covered accounts whose mailbox files have not
+	// changed recently, so an empty answer is not mistaken for a failed send.
+	StaleAccounts []accountSyncState `json:"stale_accounts,omitempty"`
 	// Reasons lists everything that kept State from "verified".
 	Reasons []string `json:"reasons,omitempty"`
+}
+
+const staleAccountThreshold = 24 * time.Hour
+
+type accountSyncState struct {
+	Account    string    `json:"account"`
+	LastChange time.Time `json:"last_change,omitempty"`
+	Age        string    `json:"age,omitempty"`
+	Stale      bool      `json:"stale"`
 }
 
 // Seams for tests: a test host may well be running a mail client, and must
@@ -73,10 +85,27 @@ const folderSep = string(os.PathSeparator)
 
 // accountScope is an --account value resolved against prefs.js.
 type accountScope struct {
-	Requested string
-	Label     string   // the account's primary identity, as results carry it
-	Dirs      []string // absolute directories holding its folders
-	RelDirs   []string // the same, relative to the profile, as the index stores folders
+	Requested          string
+	MatchedAddress     string   // exact or plus-stripped address that matched
+	MatchedPlusAddress bool     // true when Requested was name+tag@domain and matched name@domain
+	Label              string   // the account's primary identity, as results carry it
+	Dirs               []string // absolute directories holding its folders
+	RelDirs            []string // the same, relative to the profile, as the index stores folders
+}
+
+// stripPlusAddress maps "name+tag@domain" to "name@domain".
+// Addresses without "+tag" before "@" are returned unchanged.
+func stripPlusAddress(email string) string {
+	email = strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndex(email, "@")
+	if at <= 0 {
+		return email
+	}
+	local, domain := email[:at], email[at+1:]
+	if plus := strings.IndexByte(local, '+'); plus > 0 {
+		local = local[:plus]
+	}
+	return local + "@" + domain
 }
 
 // resolveAccountScope turns any address that names an account (its login, its
@@ -93,28 +122,44 @@ func resolveAccountScope(profile Profile, email string) (accountScope, error) {
 	if err != nil {
 		return scope, fmt.Errorf("read accounts from prefs.js: %w", err)
 	}
-	var known []string
-	for _, acc := range accounts {
-		names := append([]string{}, acc.Identities...)
-		if strings.Contains(acc.UserName, "@") {
-			names = append(names, acc.UserName)
-		}
-		matched := false
-		for _, n := range names {
-			if n == email {
-				matched = true
+	baseEmail := stripPlusAddress(email)
+	matchAccounts := func(target string) ([]accountInfo, []string) {
+		var matchedList []accountInfo
+		var knownList []string
+		for _, acc := range accounts {
+			names := append([]string{}, acc.Identities...)
+			if strings.Contains(acc.UserName, "@") {
+				names = append(names, acc.UserName)
+			}
+			matched := false
+			for _, n := range names {
+				if n == target {
+					matched = true
+				}
+			}
+			if acc.Label != "" {
+				desc := acc.Label
+				if len(acc.Identities) > 1 {
+					desc += " (also " + strings.Join(acc.Identities[1:], ", ") + ")"
+				}
+				knownList = append(knownList, desc)
+			}
+			if matched {
+				matchedList = append(matchedList, acc)
 			}
 		}
-		if acc.Label != "" {
-			desc := acc.Label
-			if len(acc.Identities) > 1 {
-				desc += " (also " + strings.Join(acc.Identities[1:], ", ") + ")"
-			}
-			known = append(known, desc)
+		return matchedList, knownList
+	}
+	matchedAccs, known := matchAccounts(email)
+	scope.MatchedAddress = email
+	if len(matchedAccs) == 0 && baseEmail != email {
+		matchedAccs, _ = matchAccounts(baseEmail)
+		if len(matchedAccs) > 0 {
+			scope.MatchedAddress = baseEmail
+			scope.MatchedPlusAddress = true
 		}
-		if !matched {
-			continue
-		}
+	}
+	for _, acc := range matchedAccs {
 		if scope.Label == "" {
 			scope.Label = acc.Label
 		}
@@ -249,4 +294,80 @@ func lastSyncAge(ctx context.Context, store messageStore, profile Profile) (time
 
 func recordSync(ctx context.Context, store messageStore, profile Profile) {
 	_ = store.SetMeta(ctx, "last_sync."+profile.Name, time.Now().UTC().Format(time.RFC3339))
+}
+
+// accountSyncStates reports the newest on-disk modification time for each
+// account covered by boxes, flagging accounts that have not changed within
+// maxAge. An empty list means no account is stale or boxes was empty.
+func accountSyncStates(boxes []Mailbox, dirToAccount map[string]string, now time.Time, maxAge time.Duration) []accountSyncState {
+	if maxAge <= 0 {
+		maxAge = staleAccountThreshold
+	}
+	latest := map[string]time.Time{}
+	for _, b := range boxes {
+		acct := accountForPath(b.Path, dirToAccount)
+		if acct == "" {
+			continue
+		}
+		fi, err := os.Stat(b.Path)
+		if err != nil {
+			if _, ok := latest[acct]; !ok {
+				latest[acct] = time.Time{}
+			}
+			continue
+		}
+		if prev, ok := latest[acct]; !ok || fi.ModTime().After(prev) {
+			latest[acct] = fi.ModTime()
+		}
+	}
+	var accts []string
+	for a := range latest {
+		accts = append(accts, a)
+	}
+	sort.Strings(accts)
+	var out []accountSyncState
+	for _, acct := range accts {
+		mt := latest[acct]
+		st := accountSyncState{Account: acct, LastChange: mt}
+		if mt.IsZero() {
+			st.Age = "unknown"
+			st.Stale = true
+		} else {
+			age := now.Sub(mt)
+			if age < 0 {
+				age = 0
+			}
+			st.Age = formatApproxAge(age)
+			st.Stale = age > maxAge
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func formatApproxAge(d time.Duration) string {
+	if d >= 48*time.Hour {
+		return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+	}
+	if d >= time.Hour {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	return d.Round(time.Minute).String()
+}
+
+func staleAccountWarnings(boxes []Mailbox, dirToAccount map[string]string, now time.Time, maxAge time.Duration) []string {
+	states := accountSyncStates(boxes, dirToAccount, now, maxAge)
+	var out []string
+	for _, st := range states {
+		if !st.Stale {
+			continue
+		}
+		if st.LastChange.IsZero() {
+			out = append(out, fmt.Sprintf("WARNING: account %s has no readable mailbox timestamp; verify it is syncing before treating no matches as unsent.", st.Account))
+			continue
+		}
+		out = append(out, fmt.Sprintf("WARNING: account %s has not changed on disk in %s (last change %s); verify it is syncing before treating no matches as unsent.",
+			st.Account, st.Age, st.LastChange.Local().Format("2006-01-02 15:04")))
+	}
+	return out
 }

@@ -1,0 +1,340 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExtractOTPCode(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject string
+		body    string
+		custom  string
+		want    string
+		wantOK  bool
+	}{
+		{
+			name:    "numeric code in subject",
+			subject: "Your Acme sign-in code is 516256",
+			body:    "Enter it within 10 minutes.",
+			want:    "516256",
+			wantOK:  true,
+		},
+		{
+			name:    "alphanumeric code in body",
+			subject: "Your Acme sign-in code",
+			body:    "Hi, Your Acme sign-in code is: LCN4DM\nOpen https://app.example.test/?login_challenge=01a291ca",
+			want:    "LCN4DM",
+			wantOK:  true,
+		},
+		{
+			name:    "standalone six digits",
+			subject: "Hello",
+			body:    "Use 904312 to continue.",
+			want:    "904312",
+			wantOK:  true,
+		},
+		{
+			name:    "skips word without digit",
+			subject: "Your code is expired",
+			body:    "Request a new verification code: 774411",
+			want:    "774411",
+			wantOK:  true,
+		},
+		{
+			name:    "custom regex capture group",
+			subject: "Token notice",
+			body:    "KEY=[AB-12-CD]",
+			custom:  `KEY=\[([A-Z0-9-]+)\]`,
+			want:    "AB-12-CD",
+			wantOK:  true,
+		},
+		{
+			name:    "html style and script ignored",
+			subject: "Sign in",
+			body:    htmlToText(`<html><head><style>body { color:#333333; background:#111111; }</style><script>var n = 999999;</script></head><body><p>Use the code below to sign in:</p><p>482913</p></body></html>`),
+			want:    "482913",
+			wantOK:  true,
+		},
+		{
+			name:    "four digit code on later line",
+			subject: "Verify your account",
+			body:    "Here is your 4-digit code to continue:\n\n4829\n\nExpires soon.",
+			want:    "4829",
+			wantOK:  true,
+		},
+		{
+			name:    "four digit code in html paragraphs",
+			subject: "Sign in",
+			body:    htmlToText(`<html><body><p>Use the code below to sign in:</p><p>4829</p></body></html>`),
+			want:    "4829",
+			wantOK:  true,
+		},
+		{
+			name:    "four digit code in html heading",
+			subject: "Verify your account",
+			body:    htmlToText(`<html><body><div>Here is your 4-digit code to continue:</div><h1>4829</h1></body></html>`),
+			want:    "4829",
+			wantOK:  true,
+		},
+		{
+			name:    "prefers six digit standalone over earlier eight digit id",
+			subject: "Notification",
+			body:    "Request #12345678. Enter 482913 to continue.",
+			want:    "482913",
+			wantOK:  true,
+		},
+		{
+			name:    "custom regex with only empty matches",
+			subject: "Sign in",
+			body:    "Use 482913 to continue.",
+			custom:  `x*`,
+			wantOK:  false,
+		},
+		{
+			name:    "no code present",
+			subject: "Weekly summary",
+			body:    "Nothing to enter here.",
+			wantOK:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var re *regexp.Regexp
+			if tc.custom != "" {
+				re = regexp.MustCompile(tc.custom)
+			}
+			got, ok := extractOTPCode(tc.subject, tc.body, re)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("extractOTPCode() = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestRecipientContainsAddress(t *testing.T) {
+	if !recipientContainsAddress("Alice <alice+signup@example.test>, bob@example.test", "alice+signup@example.test") {
+		t.Fatal("expected exact plus-address match")
+	}
+	if recipientContainsAddress("alice+signup2@example.test", "alice+signup@example.test") {
+		t.Fatal("prefix of another plus-address must not match")
+	}
+	if recipientContainsAddress("alice@example.test", "alice+signup@example.test") {
+		t.Fatal("base address must not match plus-address")
+	}
+}
+
+func TestWaitCodeValidationErrorsWrapSearchFailed(t *testing.T) {
+	app := &App{}
+	if err := runWaitCodeCLI(app, nil); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("no filters: expected errWaitSearchFailed, got %v", err)
+	}
+	if err := runWaitCodeCLI(app, []string{"--from", "a@example.test", "--since", "10minutes"}); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bad --since: expected errWaitSearchFailed, got %v", err)
+	}
+	if err := runWaitCodeCLI(app, []string{"--from", "a@example.test", "--code-regex", "["}); !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bad --code-regex: expected errWaitSearchFailed, got %v", err)
+	}
+	dir := t.TempDir()
+	profile := Profile{Name: "p1", AbsolutePath: dir}
+	_, err := app.waitCode(context.Background(), waitCodeOptions{
+		Profile: profile.AbsolutePath,
+		From:    "a@example.test",
+		Mode:    "bogus",
+	})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("bogus --mode: expected errWaitSearchFailed, got %v", err)
+	}
+}
+
+func TestListIMAPAccountsMultiple(t *testing.T) {
+	dir := t.TempDir()
+	prefs := `user_pref("mail.accountmanager.accounts", "account1,account2,account3,account4");
+user_pref("mail.accountmanager.defaultaccount", "account1");
+user_pref("mail.smtp.defaultserver", "smtp1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.identity.id1.useremail", "alice@example.test");
+user_pref("mail.identity.id1.smtpServer", "smtp1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap1.example.test");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.userName", "alice@example.test");
+user_pref("mail.server.server1.oauth2.issuer", "login.yahoo.com");
+user_pref("mail.smtpserver.smtp1.hostname", "smtp1.example.test");
+user_pref("mail.smtpserver.smtp1.port", 465);
+user_pref("mail.smtpserver.smtp1.username", "alice@example.test");
+user_pref("mail.smtpserver.smtp1.oauth2.issuer", "login.yahoo.com");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.account.account2.identities", "id2");
+user_pref("mail.identity.id2.useremail", "bob@example.test");
+user_pref("mail.server.server2.type", "imap");
+user_pref("mail.server.server2.hostname", "imap2.example.test");
+user_pref("mail.server.server2.port", 993);
+user_pref("mail.server.server2.userName", "bob");
+user_pref("mail.account.account3.server", "server1");
+user_pref("mail.account.account4.server", "server4");
+user_pref("mail.server.server4.type", "none");
+user_pref("mail.server.server4.hostname", "Local Folders");
+`
+	if err := os.WriteFile(filepath.Join(dir, "prefs.js"), []byte(prefs), 0o600); err != nil {
+		t.Fatalf("write prefs: %v", err)
+	}
+	accts, err := listIMAPAccounts(Profile{Name: "p1", AbsolutePath: dir})
+	if err != nil {
+		t.Fatalf("listIMAPAccounts: %v", err)
+	}
+	if len(accts) != 2 {
+		t.Fatalf("expected 2 deduplicated IMAP accounts (excluding Local Folders), got %d: %+v", len(accts), accts)
+	}
+	if accts[0].Incoming.Hostname != "imap1.example.test" || accts[1].Incoming.Hostname != "imap2.example.test" {
+		t.Fatalf("unexpected accounts: %+v", accts)
+	}
+	if accts[0].Outgoing.Username != "alice@example.test" {
+		t.Fatalf("expected OAuth account Outgoing.Username populated, got %q", accts[0].Outgoing.Username)
+	}
+	if accts[1].Outgoing.Hostname != "smtp1.example.test" {
+		t.Fatalf("expected default SMTP server fallback on account2, got %q", accts[1].Outgoing.Hostname)
+	}
+}
+
+func TestHTMLOnlySnippetAndPhraseMatch(t *testing.T) {
+	raw := strings.Join([]string{
+		"From: Updates <noreply@service.test>",
+		"To: Alex <alex@example.test>",
+		"Subject: Application status",
+		"Date: Mon, 23 Dec 2026 10:00:00 +0000",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<table><tr><td>Hi Alex,</td></tr></table><p>Your application was declined.</p>",
+	}, "\r\n")
+
+	sum, searchText, err := parseMessage(strings.NewReader(raw), "INBOX")
+	if err != nil {
+		t.Fatalf("parseMessage: %v", err)
+	}
+	wantSnippet := "Hi Alex, Your application was declined."
+	if sum.Snippet != wantSnippet {
+		t.Fatalf("parseMessage snippet = %q, want %q", sum.Snippet, wantSnippet)
+	}
+	if !strings.Contains(searchText, "hi alex, your application was declined.") {
+		t.Fatalf("expected flattened searchText for HTML-only mail, got %q", searchText)
+	}
+
+	fullSum, bodyText, err := parseMessageFull(strings.NewReader(raw), "INBOX")
+	if err != nil {
+		t.Fatalf("parseMessageFull: %v", err)
+	}
+	if fullSum.Snippet != wantSnippet {
+		t.Fatalf("parseMessageFull snippet = %q, want %q", fullSum.Snippet, wantSnippet)
+	}
+	if !strings.Contains(bodyText, "Hi Alex,\nYour application was declined.") {
+		t.Fatalf("expected parseMessageFull bodyText to preserve line breaks for OTP extraction, got %q", bodyText)
+	}
+	if !matchMessage(fullSum, bodyText, "alex, your application", "") {
+		t.Fatalf("expected matchMessage to match phrase split across HTML blocks")
+	}
+}
+
+func TestDialIMAPContextStopsSilentServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Stay completely silent (no IMAP greeting) until the client disconnects.
+		buf := make([]byte, 1)
+		_, _ = conn.Read(buf)
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	server := serverConfig{
+		Hostname:   host,
+		Port:       port,
+		SocketType: socketTypePlain,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, stop, err := dialIMAPContextWithStop(ctx, server)
+	elapsed := time.Since(start)
+	if stop != nil {
+		stop()
+	}
+	if err == nil {
+		t.Fatal("expected error from silent IMAP server")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("dialIMAPContextWithStop hung past context deadline: %v", elapsed)
+	}
+	<-done
+}
+
+func TestRefreshAccessTokenContextTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	orig := providerConfigs["test-silent"]
+	providerConfigs["test-silent"] = oauthProviderConfig{
+		Name:          "test-silent",
+		TokenEndpoint: srv.URL,
+		ClientID:      "client-id",
+	}
+	defer func() {
+		if orig.Name == "" {
+			delete(providerConfigs, "test-silent")
+		} else {
+			providerConfigs["test-silent"] = orig
+		}
+	}()
+
+	acct := sendAccountConfig{
+		Incoming: serverConfig{Issuer: "test-silent"},
+		Identity: identityConfig{Email: "user@example.test"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := refreshAccessTokenContext(ctx, acct, "dummy-refresh")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from silent token endpoint")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("refreshAccessTokenContext hung past context deadline: %v", elapsed)
+	}
+}

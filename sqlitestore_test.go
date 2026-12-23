@@ -113,7 +113,7 @@ func TestSQLiteSearchDrivesFromFullTextIndex(t *testing.T) {
 		"folders": {profile: "p1", folderPrefixes: []string{"INBOX"}, limit: 20},
 		"account": {profile: "p1", account: "alice@example.test"},
 		"window":  {profile: "p1", since: since, till: since.AddDate(1, 0, 0), limit: 20},
-		"sender":  {profile: "p1", sender: "bob"},
+		"people":  {profile: "p1", sender: "bob", recipient: "alice"},
 	} {
 		q.ftsExpr = ftsExpression("invoice", "AND", false)
 		query, args := searchSQL(q, q.ftsExpr)

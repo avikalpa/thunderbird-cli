@@ -27,6 +27,29 @@ without a table, which stays stable and is easy for another tool to parse.
 
 See [Searching and reading mail](searching-and-reading.md) for the full set of `tb q` options.
 
+## Waiting for a sign-in code
+
+```bash
+code=$(tb wait-code --account you+signup@example.org --from noreply@example.org --timeout 90s)
+```
+
+`tb wait-code` asks the mail server again and again until a matching message arrives, and prints
+only the code. It looks at mail from the last five minutes unless `--since` says otherwise. Give it
+at least one of `--account`, `--to`, `--from` or `--query`. In each account it searches the inbox,
+the spam folders and, on Gmail, All Mail.
+
+Read the exit status before concluding anything:
+
+| Exit | Meaning |
+|---|---|
+| `0` | A code was found and printed. |
+| `1` | Every account and folder in scope was searched, and no code had arrived. |
+| `2` | Something was not searched. Standard error names it, so this is never "no code". |
+
+The command ends at about `--timeout` even if a server stops answering. A POP3 account cannot be
+polled, so a wait across all accounts exits `2` on a profile that has one; name the account to
+search, or use `--mode local` with the mail client running.
+
 ## Example instructions for an agent
 
 These are worded the way you might ask an agent to do the job. They work because they tell it

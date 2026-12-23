@@ -72,6 +72,8 @@ type MailSummary struct {
 	// rather than scored at ingest so ranking can change without a re-ingest.
 	ImportanceScore int
 	ImportanceWhy   []string
+	To              string // decoded To header (populated by parseMessageFull)
+	Cc              string // decoded Cc header (populated by parseMessageFull)
 	Recipients      string // To + Cc, decoded
 	ListID          string // List-Id / List-Unsubscribe presence marks bulk mail
 	InReplyTo       string
@@ -255,8 +257,9 @@ func mailMain(args []string) {
 		sinceShort := cmd.String("ds", "", "alias for --since")
 		till := cmd.String("till", "", "only include messages on/before YYYY-MM-DD")
 		tillShort := cmd.String("dt", "", "alias for --till")
-		account := cmd.String("account", "", "filter by account email")
+		account := cmd.String("account", "", "filter by account email (accepts plus-addresses)")
 		accountShort := cmd.String("ac", "", "alias for --account")
+		recipient := cmd.String("to", "", "restrict to messages whose To/Cc contains this")
 		raw := cmd.Bool("raw", false, "plain output (no table; LLM-friendly)")
 		legacyNoFancy := cmd.Bool("no-fancy", false, "deprecated: use --raw")
 		refresh := cmd.Bool("refresh", false, "incremental refresh (ingest changed folders) before searching")
@@ -302,7 +305,7 @@ func mailMain(args []string) {
 		if acct == "" {
 			acct = *accountShort
 		}
-		if err := app.search(pos[0], *profileName, *folderLike, acct, *limit, useRaw, sinceTime, tillTime, *refresh, *fullRescan, *fuzzy); err != nil {
+		if err := app.searchWithRecipient(pos[0], *profileName, *folderLike, acct, *recipient, *limit, useRaw, sinceTime, tillTime, *refresh, *fullRescan, *fuzzy); err != nil {
 			log.Fatalf("search: %v", err)
 		}
 	case "compose":
@@ -365,6 +368,7 @@ func mailMain(args []string) {
 		includeAll := cmd.Bool("include-noise", false, "do not demote Trash/Junk copies")
 		noRefresh := cmd.Bool("no-refresh", false, "do not launch the mail client to sync; mail already on disk is still indexed before searching")
 		sender := cmd.String("from", "", "restrict to messages whose From contains this")
+		recipient := cmd.String("to", "", "restrict to messages whose To/Cc contains this")
 		attach := cmd.Bool("attachments", false, "list each message's attachments")
 		withBody := cmd.Bool("body", false, "include message bodies, so no follow-up read is needed")
 		bodyChars := cmd.Int("body-chars", 4000, "max body characters per message")
@@ -404,6 +408,7 @@ func mailMain(args []string) {
 			IncludeAll: *includeAll,
 			NoRefresh:  *noRefresh,
 			Sender:     *sender,
+			Recipient:  *recipient,
 			Attach:     *attach,
 			WithBody:   *withBody,
 			BodyChars:  *bodyChars,
@@ -565,6 +570,15 @@ func mailMain(args []string) {
 		}
 	case "help", "-h", "--help":
 		mailUsage()
+	case "wait-code":
+		if err := runWaitCodeCLI(app, args[1:]); err != nil {
+			if errors.Is(err, errWaitTimeout) {
+				fmt.Fprintf(os.Stderr, "wait-code: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "wait-code: %v\n", err)
+			os.Exit(2)
+		}
 	case "show":
 		cmd := flag.NewFlagSet("show", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -605,7 +619,8 @@ func mailUsage() {
 	log.Println("  folders [--profile name]             list mailboxes for a profile")
 	log.Println("  recent [folder] [--profile p] [--account/--ac email] [--limit N] [--query q] [--raw] [--sync]  show newest messages from a folder (defaults to the inbox) before narrowing search terms")
 	log.Println("  unified [--profile p] [--account/--ac email] [--limit N] [--query q] [--raw] [--sync] [--oldest] [--ignore-account a,b] [--ignore-folder x,y]  show a unified inbox list across accounts")
-	log.Println("  search <query> [--since/--ds YYYY-MM-DD] [--till/--dt YYYY-MM-DD] [--account/--ac email] [--folder name] [--refresh] [--full-rescan] [--raw] [--fuzzy]")
+	log.Println("  search <query> [--since/--ds YYYY-MM-DD] [--till/--dt YYYY-MM-DD] [--account/--ac email] [--to addr] [--folder name] [--refresh] [--full-rescan] [--raw] [--fuzzy]")
+	log.Println("  wait-code [--account email] [--to addr] [--from sender] [--query q] [--since spec] [--timeout 2m] [--interval 3s] [--mode auto|imap|local] [--code-regex re]")
 	log.Println("  index [--profile p] [--folder f] [--account/--ac email] [--tail N]   prebuild cache for faster search")
 	log.Println("  fetch [--profile p] [--sync] [--prune] [--full] [--account/--ac email] [--folder f] [--max-messages N] [--tail N]  ingest mail into the configured cache backend")
 	log.Println("  sync [--profile p] [--timeout 90s] [--headless]  run Thunderbird/Betterbird sync without requiring a cache backend")
@@ -1217,10 +1232,22 @@ func matchMessage(summary MailSummary, bodyText, queryLower, messageID string) b
 		return strings.TrimSpace(summary.MessageID) == strings.TrimSpace(messageID)
 	}
 	blob := strings.ToLower(strings.Join([]string{summary.Subject, summary.From, bodyText}, " "))
-	return strings.Contains(blob, queryLower)
+	if strings.Contains(blob, queryLower) {
+		return true
+	}
+	flatQuery := strings.Join(strings.Fields(queryLower), " ")
+	if flatQuery == "" {
+		return false
+	}
+	flatBlob := strings.Join(strings.Fields(blob), " ")
+	return strings.Contains(flatBlob, flatQuery)
 }
 
 func (a *App) search(query, profileName, folderLike, accountEmail string, limit int, raw bool, since, till time.Time, refresh bool, fullRescan bool, fuzzy bool) error {
+	return a.searchWithRecipient(query, profileName, folderLike, accountEmail, "", limit, raw, since, till, refresh, fullRescan, fuzzy)
+}
+
+func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, recipient string, limit int, raw bool, since, till time.Time, refresh bool, fullRescan bool, fuzzy bool) error {
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
@@ -1250,7 +1277,7 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 	cacheCount, countErr := store.CountMessages(ctx, profile.Name)
 	if countErr == nil && cacheCount == 0 && !refresh && !fullRescan {
 		log.Printf("info: cache empty for profile %s, scanning mailbox files directly", profile.Name)
-		return a.searchDirect(profile, query, folderLike, accountEmail, limit, raw, since, till, fuzzy)
+		return a.searchDirectWithRecipient(profile, query, folderLike, accountEmail, recipient, limit, raw, since, till, fuzzy)
 	}
 
 	if refresh || fullRescan {
@@ -1274,6 +1301,7 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 	}
 	hits, err := store.Search(ctx, queryOptions{
 		query:          query,
+		recipient:      recipient,
 		folderPrefixes: acctScope.RelDirs,
 		folderLike:     folderLike,
 		since:          since,
@@ -1283,7 +1311,7 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 	})
 	if err != nil {
 		log.Printf("warn: search store failed, scanning mailbox files directly: %v", err)
-		return a.searchDirect(profile, query, folderLike, accountEmail, limit, raw, since, till, fuzzy)
+		return a.searchDirectWithRecipient(profile, query, folderLike, accountEmail, recipient, limit, raw, since, till, fuzzy)
 	}
 	var warnings []string
 	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
@@ -1298,19 +1326,33 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 			boxes = named
 		}
 		warnings = unreadableWarnings(ctx, store, profile, boxes)
+		dirToAccount, _ := a.accountDirIndex(profile)
+		warnings = append(warnings, staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)...)
 	}
 	if len(hits) == 0 {
 		if !since.IsZero() || !till.IsZero() {
+			// Keep the outside-window hint bounded by the date index so an
+			// empty --since search never triggers a full FTS5 table scan.
+			var fbSince time.Time
+			if !since.IsZero() {
+				fbSince = since.Add(-90 * 24 * time.Hour)
+			}
 			fallbackHits, fallbackErr := store.Search(ctx, queryOptions{
 				query:          query,
+				recipient:      recipient,
 				folderPrefixes: acctScope.RelDirs,
 				folderLike:     folderLike,
+				since:          fbSince,
 				limit:          3,
 				profile:        profile.Name,
 			})
 			if fallbackErr == nil && len(fallbackHits) > 0 {
 				fmt.Println("No matches in the requested date range.")
-				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
+				scope := "outside the date filter"
+				if !since.IsZero() {
+					scope = "in the 90 days before --since (or after)"
+				}
+				fmt.Printf("Found %d matching message(s) %s. Newest match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
 				for _, w := range warnings {
 					fmt.Println(w)
@@ -1332,26 +1374,40 @@ func (a *App) search(query, profileName, folderLike, accountEmail string, limit 
 }
 
 func (a *App) searchDirect(profile Profile, query, folderLike, accountEmail string, limit int, raw bool, since, till time.Time, fuzzy bool) error {
+	return a.searchDirectWithRecipient(profile, query, folderLike, accountEmail, "", limit, raw, since, till, fuzzy)
+}
+
+func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, accountEmail, recipient string, limit int, raw bool, since, till time.Time, fuzzy bool) error {
 	boxes, dirToAccount, err := a.searchBoxes(profile, folderLike, accountEmail)
 	if err != nil {
 		return err
 	}
-	hits, err := directSearchMailboxes(profile.Name, boxes, dirToAccount, query, limit, since, till, fuzzy)
+	warnings := staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)
+	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, fuzzy)
 	if err != nil {
 		return err
 	}
 	if len(hits) == 0 {
 		if !since.IsZero() || !till.IsZero() {
-			fallbackHits, fallbackErr := directSearchMailboxes(profile.Name, boxes, dirToAccount, query, 3, time.Time{}, time.Time{}, fuzzy)
+			fallbackHits, fallbackErr := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, 3, time.Time{}, time.Time{}, fuzzy)
 			if fallbackErr == nil && len(fallbackHits) > 0 {
 				fmt.Println("No matches in the requested date range.")
 				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
+				for _, w := range warnings {
+					fmt.Println(w)
+				}
 				return nil
 			}
 		}
 		fmt.Println("No matches.")
+		for _, w := range warnings {
+			fmt.Println(w)
+		}
 		return nil
+	}
+	for _, w := range warnings {
+		log.Print(w)
 	}
 	return printHits(hits, limit, raw)
 }
@@ -2840,6 +2896,10 @@ func printSortedHits(hits []MailSummary, limit int, raw bool) error {
 }
 
 func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[string]string, query string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
+	return directSearchMailboxesWithRecipient(profile, boxes, dirToAccount, query, "", limit, since, till, fuzzy)
+}
+
+func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAccount map[string]string, query, recipient string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
 	candidates, err := shortlistMailboxes(query, boxes)
 	if err != nil {
 		log.Printf("warn: direct search shortlist failed, scanning all candidate mailboxes: %v", err)
@@ -2849,13 +2909,30 @@ func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[str
 		return nil, nil
 	}
 	match := makeSearchMatcher(query, fuzzy)
+	recipLower := strings.ToLower(strings.TrimSpace(recipient))
+	boxLimit := limit
+	if recipLower != "" {
+		boxLimit = 0
+	}
 	var hits []MailSummary
 	for _, box := range candidates {
 		account := accountForPath(box.Path, dirToAccount)
-		boxHits, _, err := searchMailbox(box, match, limit, since, till, 0, account, 0)
+		boxHits, _, err := searchMailbox(box, match, boxLimit, since, till, 0, account, 0)
 		if err != nil {
 			log.Printf("warn: search %s: %v", box.Name, err)
 			continue
+		}
+		if recipLower != "" {
+			var filtered []MailSummary
+			for _, h := range boxHits {
+				if strings.Contains(strings.ToLower(h.Recipients), recipLower) {
+					filtered = append(filtered, h)
+				}
+			}
+			if limit > 0 && len(filtered) > limit {
+				filtered = filtered[len(filtered)-limit:]
+			}
+			boxHits = filtered
 		}
 		decorateMessages(boxHits, profile, account)
 		hits = append(hits, boxHits...)
@@ -3350,8 +3427,12 @@ func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
 	if bodyText == "" {
 		bodyText = alt
 	}
-	snippet := firstNonEmptyLine(bodyText)
-	searchText := strings.ToLower(strings.Join([]string{subject, from, dateHeader, bodyText}, " "))
+	snippet := snippetFromBody(plain, alt)
+	searchBody := bodyText
+	if plain == "" {
+		searchBody = strings.Join(strings.Fields(alt), " ")
+	}
+	searchText := strings.ToLower(strings.Join([]string{subject, from, dateHeader, searchBody}, " "))
 	to, _ := decode.DecodeHeader(msg.Header.Get("To"))
 	cc, _ := decode.DecodeHeader(msg.Header.Get("Cc"))
 	return MailSummary{
@@ -3388,6 +3469,9 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 	decode := new(mime.WordDecoder)
 	subject, _ := decode.DecodeHeader(msg.Header.Get("Subject"))
 	from, _ := decode.DecodeHeader(msg.Header.Get("From"))
+	to, _ := decode.DecodeHeader(msg.Header.Get("To"))
+	cc, _ := decode.DecodeHeader(msg.Header.Get("Cc"))
+	replyTo, _ := decode.DecodeHeader(msg.Header.Get("Reply-To"))
 	dateHeader := msg.Header.Get("Date")
 	when := dateHeader
 	var whenTime time.Time
@@ -3401,14 +3485,21 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 	if bodyText == "" {
 		bodyText = alt
 	}
+	toClean := strings.TrimSpace(to)
+	ccClean := strings.TrimSpace(cc)
+	replyToClean := strings.TrimSpace(replyTo)
 	return MailSummary{
-		Folder:    folderName,
-		Subject:   strings.TrimSpace(subject),
-		From:      strings.TrimSpace(from),
-		Date:      when,
-		MessageID: messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
-		Snippet:   firstNonEmptyLine(bodyText),
-		When:      whenTime,
+		Folder:     folderName,
+		Subject:    strings.TrimSpace(subject),
+		From:       strings.TrimSpace(from),
+		To:         toClean,
+		Cc:         ccClean,
+		ReplyTo:    replyToClean,
+		Recipients: strings.TrimSpace(strings.TrimSuffix(toClean+", "+ccClean, ", ")),
+		Date:       when,
+		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
+		Snippet:    snippetFromBody(plain, alt),
+		When:       whenTime,
 	}, bodyText, nil
 }
 
@@ -3482,6 +3573,15 @@ func normalizeSubject(sub string) string {
 
 func printFullMessage(m MailSummary, body string) {
 	fmt.Printf("From: %s\n", m.From)
+	if m.To != "" {
+		fmt.Printf("To: %s\n", m.To)
+	}
+	if m.Cc != "" {
+		fmt.Printf("Cc: %s\n", m.Cc)
+	}
+	if m.ReplyTo != "" {
+		fmt.Printf("Reply-To: %s\n", m.ReplyTo)
+	}
 	fmt.Printf("Subject: %s\n", m.Subject)
 	fmt.Printf("Date: %s\n", m.Date)
 	if m.Account != "" {
@@ -3504,6 +3604,13 @@ func firstNonEmptyLine(body string) string {
 		}
 	}
 	return ""
+}
+
+func snippetFromBody(plain, alt string) string {
+	if plain != "" {
+		return firstNonEmptyLine(plain)
+	}
+	return truncate(strings.Join(strings.Fields(alt), " "), 160)
 }
 
 func extractText(h mail.Header, body []byte) (plain string, fallback string) {
@@ -3588,26 +3695,88 @@ func convertCharset(body []byte, cs string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, maxPartBytes))
 }
 
+func isSkippedHTMLTag(name string) bool {
+	switch strings.ToLower(name) {
+	case "style", "script":
+		return true
+	}
+	return false
+}
+
+func isBlockHTMLTag(name string) bool {
+	switch strings.ToLower(name) {
+	case "br", "p", "div", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
+		"section", "article", "header", "footer", "table", "blockquote", "pre", "hr":
+		return true
+	}
+	return false
+}
+
 func htmlToText(htmlBody string) string {
 	z := html.NewTokenizer(strings.NewReader(htmlBody))
 	var b strings.Builder
+	skipDepth := 0
+	writeBreak := func() {
+		if b.Len() == 0 {
+			return
+		}
+		s := b.String()
+		if s[len(s)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+	}
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
 			break
 		}
-		if tt == html.TextToken {
+		switch tt {
+		case html.StartTagToken:
+			tn, _ := z.TagName()
+			name := string(tn)
+			if isSkippedHTMLTag(name) {
+				skipDepth++
+			} else if skipDepth == 0 && isBlockHTMLTag(name) {
+				writeBreak()
+			}
+		case html.SelfClosingTagToken:
+			tn, _ := z.TagName()
+			if skipDepth == 0 && isBlockHTMLTag(string(tn)) {
+				writeBreak()
+			}
+		case html.EndTagToken:
+			tn, _ := z.TagName()
+			name := string(tn)
+			if isSkippedHTMLTag(name) && skipDepth > 0 {
+				skipDepth--
+			} else if skipDepth == 0 && isBlockHTMLTag(name) {
+				writeBreak()
+			}
+		case html.TextToken:
+			if skipDepth > 0 {
+				continue
+			}
 			t := strings.TrimSpace(string(z.Text()))
 			if t != "" {
 				if b.Len() > 0 {
-					b.WriteByte(' ')
+					s := b.String()
+					if s[len(s)-1] != '\n' && s[len(s)-1] != ' ' {
+						b.WriteByte(' ')
+					}
 				}
 				b.WriteString(t)
 			}
 		}
 	}
-	words := strings.Fields(b.String())
-	return strings.Join(words, " ")
+	rawLines := strings.Split(b.String(), "\n")
+	var lines []string
+	for _, line := range rawLines {
+		words := strings.Fields(line)
+		if len(words) > 0 {
+			lines = append(lines, strings.Join(words, " "))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func truncate(s string, n int) string {
