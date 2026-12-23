@@ -6,6 +6,12 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **A busy index no longer fails the run.** A search that finds changed folders
+  writes them to the index, and re-reading a large one holds the write lock for
+  longer than the five seconds `tb` used to wait, so the second process stopped
+  with `database is locked`. Writes now wait up to two minutes, say so once on
+  stderr, and still end when the command's own deadline does.
+- **`tb --version` prints the version and commit**, the same as `tb version`.
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.

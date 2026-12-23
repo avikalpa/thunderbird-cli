@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,7 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type sqliteStore struct {
@@ -42,6 +45,68 @@ func openSQLiteStore(path string) (*sqliteStore, error) {
 		return nil, err
 	}
 	return store, nil
+}
+
+// sqliteBusyWait bounds how long a write waits for another process's write
+// to finish. A folder is written in one transaction, and re-reading a folder of
+// some 34,000 messages on a loaded machine held the lock for 36 seconds; the
+// five seconds of busy_timeout alone lost that race. A variable for tests.
+var sqliteBusyWait = 2 * time.Minute
+
+// retryBusy runs a write until it stops reporting a locked index, ctx ends, or
+// sqliteBusyWait has passed. The wait is here and not in a longer busy_timeout
+// because cancelling a context does not interrupt SQLite's own busy wait: a
+// caller with a deadline would overshoot it by the whole timeout.
+func retryBusy(ctx context.Context, write func() error) error {
+	bound := sqliteBusyWait
+	start := time.Now()
+	announced := false
+	for {
+		err := write()
+		if err == nil || !isSQLiteBusy(err) {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("%w while the index was locked by another process", ctxErr)
+		}
+		if time.Since(start) >= bound {
+			return fmt.Errorf("index still locked by another process after %s: %w", time.Since(start).Round(time.Second), err)
+		}
+		if !announced {
+			announced = true
+			log.Printf("info: another process is writing the index; waiting up to %s", bound)
+		}
+		// Some locks are refused at once, without the busy handler running.
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// isSQLiteBusy reports whether err is SQLITE_BUSY, including its extended codes.
+func isSQLiteBusy(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_BUSY
+}
+
+func (s *sqliteStore) exec(ctx context.Context, query string, args ...any) error {
+	return retryBusy(ctx, func() error {
+		_, err := s.db.ExecContext(ctx, query, args...)
+		return err
+	})
+}
+
+// begin opens a write transaction. _txlock=immediate takes the write lock
+// here, so this is where a transaction meets another writer.
+func (s *sqliteStore) begin(ctx context.Context) (*sql.Tx, error) {
+	var tx *sql.Tx
+	err := retryBusy(ctx, func() error {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		return err
+	})
+	return tx, err
 }
 
 func (s *sqliteStore) Info() StoreInfo {
@@ -102,7 +167,7 @@ func (s *sqliteStore) ensureSchema(ctx context.Context) error {
 		END;`,
 	}
 	for _, stmt := range stmts {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+		if err := s.exec(ctx, stmt); err != nil {
 			return err
 		}
 	}
@@ -139,8 +204,7 @@ func (s *sqliteStore) migrateColumns(ctx context.Context) error {
 		err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tb_messages WHERE message_id = '')`).Scan(&exists)
 		return exists, err
 	}, func(ctx context.Context) error {
-		_, err := s.db.ExecContext(ctx, `DELETE FROM tb_messages WHERE message_id = ''`)
-		return err
+		return s.exec(ctx, `DELETE FROM tb_messages WHERE message_id = ''`)
 	})
 	for col, ddl := range map[string]string{
 		"recipients":  `ALTER TABLE tb_messages ADD COLUMN recipients TEXT`,
@@ -156,7 +220,7 @@ func (s *sqliteStore) migrateColumns(ctx context.Context) error {
 		if have[col] {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+		if err := s.exec(ctx, ddl); err != nil {
 			// Two tb processes creating the same fresh index race here; the
 			// loser finds the column already added, which is the goal.
 			if strings.Contains(err.Error(), "duplicate column name") {
@@ -172,7 +236,7 @@ func (s *sqliteStore) Upsert(ctx context.Context, msgs []MailSummary) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -358,11 +422,10 @@ func (s *sqliteStore) CountMessages(ctx context.Context, profile string) (int64,
 }
 
 func (s *sqliteStore) SetMeta(ctx context.Context, key, val string) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.exec(ctx, `
 INSERT INTO tb_meta (key, val) VALUES (?, ?)
 ON CONFLICT(key) DO UPDATE SET val=excluded.val
 `, key, val)
-	return err
 }
 
 func (s *sqliteStore) GetMeta(ctx context.Context, key string) (string, error) {
@@ -392,7 +455,7 @@ func (s *sqliteStore) PruneMissing(ctx context.Context, profile string, keepIDs 
 	if len(keepIDs) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -447,6 +510,7 @@ func sqliteRuntimeAvailable() bool {
 // sqliteDSN builds the connection string for the index. Several tb processes
 // share one index (a watcher, a timer, an interactive search), so every
 // connection waits up to five seconds for a writer instead of failing at once.
+// Writes go on waiting past that; see retryBusy.
 func sqliteDSN(path string) string {
 	// Clean first: "//tmp/x.db" would otherwise read as a URI with host "tmp".
 	path = filepath.ToSlash(filepath.Clean(path))
