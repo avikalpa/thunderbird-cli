@@ -403,3 +403,121 @@ func TestHTMLOnlySnippetAndPhraseMatch(t *testing.T) {
 		t.Fatalf("expected matchMessage to match phrase split across HTML blocks")
 	}
 }
+
+func TestWaitForCodeLateCodeWithFailingAccount(t *testing.T) {
+	now := time.Now()
+	good := sendAccountConfig{
+		Identity: identityConfig{Email: "good@example.test"},
+		Incoming: serverConfig{Hostname: "imap-good.example.test", Username: "good@example.test"},
+	}
+	bad := sendAccountConfig{
+		Identity: identityConfig{Email: "bad@example.test"},
+		Incoming: serverConfig{Hostname: "imap-bad.example.test", Username: "bad@example.test"},
+	}
+	opts := waitCodeOptions{
+		From:     "noreply@service.test",
+		Since:    now.Add(-5 * time.Minute),
+		Timeout:  500 * time.Millisecond,
+		Interval: 10 * time.Millisecond,
+	}
+
+	// Code arrives on the third poll while the bad account keeps failing.
+	attempt := 0
+	code, err := waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		attempt++
+		cur := attempt
+		return pollIMAPAccounts(pollCtx, []sendAccountConfig{bad, good}, opts, func(_ context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+			if acct.Identity.Email == "bad@example.test" {
+				return nil, fmt.Errorf("%w: connection refused", errWaitSearchFailed)
+			}
+			if cur < 3 {
+				return nil, nil
+			}
+			return []MailSummary{{
+				From:    "Service <noreply@service.test>",
+				Subject: "Your sign-in code",
+				Body:    "Enter 739104 to sign in.",
+				When:    now,
+			}}, nil
+		})
+	}, opts)
+	if err != nil {
+		t.Fatalf("expected late code from healthy account to succeed, got error: %v", err)
+	}
+	if code != "739104" {
+		t.Fatalf("got code %q, want 739104", code)
+	}
+	if attempt != 3 {
+		t.Fatalf("expected 3 polls, got %d", attempt)
+	}
+
+	// If no code arrives and the bad account keeps failing, exit with errWaitSearchFailed naming it.
+	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		return pollIMAPAccounts(pollCtx, []sendAccountConfig{good, bad}, opts, func(_ context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+			if acct.Identity.Email == "bad@example.test" {
+				return nil, fmt.Errorf("%w: connection refused", errWaitSearchFailed)
+			}
+			return nil, nil
+		})
+	}, waitCodeOptions{
+		From:     opts.From,
+		Since:    opts.Since,
+		Timeout:  60 * time.Millisecond,
+		Interval: 10 * time.Millisecond,
+	})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("expected errWaitSearchFailed after persistent failure, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "bad@example.test") {
+		t.Fatalf("expected error to name bad@example.test, got %v", err)
+	}
+
+	// If a transient failure clears on a later poll and no code arrives, report timeout.
+	transientPoll := 0
+	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		transientPoll++
+		cur := transientPoll
+		return pollIMAPAccounts(pollCtx, []sendAccountConfig{good, bad}, opts, func(_ context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+			if acct.Identity.Email == "bad@example.test" && cur == 1 {
+				return nil, fmt.Errorf("%w: temporary error", errWaitSearchFailed)
+			}
+			return nil, nil
+		})
+	}, waitCodeOptions{
+		From:     opts.From,
+		Since:    opts.Since,
+		Timeout:  60 * time.Millisecond,
+		Interval: 10 * time.Millisecond,
+	})
+	if !errors.Is(err, errWaitTimeout) {
+		t.Fatalf("expected errWaitTimeout after transient failure recovered, got %v", err)
+	}
+}
+
+func TestWaitForCodeNeverPollsWithExpiredContext(t *testing.T) {
+	// Poll that errors immediately if given an expired context must still result in errWaitTimeout.
+	polls := 0
+	_, err := waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		polls++
+		if err := pollCtx.Err(); err != nil {
+			return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+		return nil, nil
+	}, waitCodeOptions{Timeout: 65 * time.Millisecond, Interval: 20 * time.Millisecond})
+	if !errors.Is(err, errWaitTimeout) {
+		t.Fatalf("expected errWaitTimeout, got %v (polls=%d)", err, polls)
+	}
+	if polls == 0 {
+		t.Fatal("expected at least one poll")
+	}
+
+	// Poll that blocks until its context hits the overall wait deadline must report timeout, not search failed.
+	_, err = waitForCode(context.Background(), func(pollCtx context.Context) ([]MailSummary, error) {
+		<-pollCtx.Done()
+		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, pollCtx.Err())
+	}, waitCodeOptions{Timeout: 40 * time.Millisecond, Interval: 10 * time.Millisecond})
+	if !errors.Is(err, errWaitTimeout) {
+		t.Fatalf("expected errWaitTimeout when poll hits wait deadline, got %v", err)
+	}
+}

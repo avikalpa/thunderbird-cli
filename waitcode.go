@@ -242,14 +242,29 @@ func pollIMAPAccounts(
 		if _, ok := findMatchingCode(all, opts); ok {
 			return all, nil
 		}
-		return nil, fmt.Errorf("%w: %s", errWaitSearchFailed, strings.Join(failed, "; "))
+		return nil, retryablePollError{
+			err: fmt.Errorf("%w: %s", errWaitSearchFailed, strings.Join(failed, "; ")),
+		}
 	}
 	return all, nil
 }
 
+// retryablePollError marks a transient or partial account failure during polling.
+// waitForCode keeps polling until the deadline so a late code on a healthy
+// account can still win, then returns the wrapped error (exit 2) if no code
+// arrives and the failure persisted.
+type retryablePollError struct {
+	err error
+}
+
+func (e retryablePollError) Error() string { return e.err.Error() }
+func (e retryablePollError) Unwrap() error { return e.err }
+
 // waitForCode polls until a matching message yields a code or the deadline
-// passes. A poll error immediately returns errWaitSearchFailed (or preserves
-// errWaitStale) so callers never mistake a broken or stale search for "no code".
+// passes. A non-retryable poll error immediately returns errWaitSearchFailed
+// (or preserves errWaitStale) so callers never mistake a broken or stale search
+// for "no code". Retryable partial-account errors keep polling until the
+// deadline and only return errWaitSearchFailed if no code arrives.
 func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary, error), opts waitCodeOptions) (string, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -259,38 +274,65 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 	if interval <= 0 {
 		interval = 3 * time.Second
 	}
+	perPollTimeout := 15 * time.Second
+	if timeout < perPollTimeout {
+		perPollTimeout = timeout
+	}
 	deadline := time.Now().Add(timeout)
-	pollCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
+	timeoutErr := errWaitTimeout
+	if !opts.Since.IsZero() {
+		timeoutErr = fmt.Errorf("%w (since %s)", errWaitTimeout, opts.Since.Format(time.RFC3339))
+	}
+	var lastErr error
+	finish := func() (string, error) {
+		if lastErr != nil {
+			return "", lastErr
+		}
+		return "", timeoutErr
+	}
 	for {
+		rem := time.Until(deadline)
+		if rem <= 0 || ctx.Err() != nil {
+			return finish()
+		}
+		pollTimeout := perPollTimeout
+		if rem < pollTimeout {
+			pollTimeout = rem
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
 		msgs, err := poll(pollCtx)
+		pollDeadlineHit := errors.Is(pollCtx.Err(), context.DeadlineExceeded) && !time.Now().Before(deadline)
+		cancel()
 		if err != nil {
-			if errors.Is(err, errWaitStale) || errors.Is(err, errWaitSearchFailed) {
+			if errors.Is(err, errWaitStale) {
 				return "", err
 			}
-			return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+			if pollDeadlineHit {
+				return finish()
+			}
+			var retryErr retryablePollError
+			if errors.As(err, &retryErr) {
+				lastErr = retryErr.err
+			} else {
+				if errors.Is(err, errWaitSearchFailed) {
+					return "", err
+				}
+				return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+			}
+		} else {
+			lastErr = nil
+			if code, ok := findMatchingCode(msgs, opts); ok {
+				return code, nil
+			}
 		}
-		if code, ok := findMatchingCode(msgs, opts); ok {
-			return code, nil
-		}
-		timeoutErr := errWaitTimeout
-		if !opts.Since.IsZero() {
-			timeoutErr = fmt.Errorf("%w (since %s)", errWaitTimeout, opts.Since.Format(time.RFC3339))
-		}
-		if time.Now().After(deadline) {
-			return "", timeoutErr
-		}
-		wait := interval
-		if rem := time.Until(deadline); rem < wait {
-			wait = rem
-		}
-		if wait <= 0 {
-			return "", timeoutErr
+		rem = time.Until(deadline)
+		if rem <= 0 || rem <= interval {
+			return finish()
 		}
 		select {
 		case <-ctx.Done():
-			return "", timeoutErr
-		case <-time.After(wait):
+			return finish()
+		case <-time.After(interval):
 		}
 	}
 }
@@ -450,19 +492,24 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 	var sendAccts []sendAccountConfig
 	if mode == "imap" || mode == "auto" {
 		lookup := acctScope.Label
-		if lookup == "" {
-			lookup = stripPlusAddress(opts.To)
-		}
+		resolved := false
 		if lookup != "" {
 			if sa, sErr := resolveSendAccount(profile, lookup); sErr == nil && sa.Incoming.Hostname != "" {
 				sendAccts = []sendAccountConfig{sa}
+				resolved = true
 			} else if mode == "imap" {
 				if sErr != nil {
 					return "", fmt.Errorf("%w: %v", errWaitSearchFailed, sErr)
 				}
 				return "", fmt.Errorf("%w: no IMAP server configured for account %s", errWaitSearchFailed, lookup)
 			}
-		} else {
+		} else if toBase := stripPlusAddress(opts.To); toBase != "" {
+			if sa, sErr := resolveSendAccount(profile, toBase); sErr == nil && sa.Incoming.Hostname != "" {
+				sendAccts = []sendAccountConfig{sa}
+				resolved = true
+			}
+		}
+		if !resolved && acctScope.Label == "" {
 			accts, lErr := listIMAPAccounts(profile)
 			if lErr == nil && len(accts) > 0 {
 				sendAccts = accts
