@@ -6,6 +6,12 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **Keyword search answers in about a second on a large index.** The SQLite
+  planner could walk every indexed message and rerun the full-text match for
+  each one; the search now always starts from the full-text index. On an index
+  of 98,000 messages (1.1 GB), `tb q "invoice"` went from 38 s to about 1 s,
+  and `tb q "your order"` from over seven minutes to about 2 s. The index
+  format is unchanged and nothing is rebuilt.
 - **Damaged mail no longer counts as indexed.** A folder holding mail that
   cannot be parsed (a stretch with no `From ` separator line, or headers that do
   not parse) used to be recorded as fully indexed, so "no match" was reported as

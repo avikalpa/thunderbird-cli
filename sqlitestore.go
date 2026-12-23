@@ -229,8 +229,39 @@ ON CONFLICT(profile, message_id) DO UPDATE SET
 }
 
 func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, error) {
+	matchExpr := q.ftsExpr
+	if matchExpr == "" {
+		matchExpr = ftsQuery(q.query)
+	}
+	query, args := searchSQL(q, matchExpr)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MailSummary
+	for rows.Next() {
+		var (
+			m        MailSummary
+			whenUnix int64
+		)
+		if err := rows.Scan(&m.Profile, &m.MessageID, &m.Folder, &m.Subject, &m.From, &m.Snippet, &m.Search, &whenUnix, &m.Date, &m.Account,
+			&m.Recipients, &m.ListID, &m.InReplyTo, &m.References, &m.ReplyTo); err != nil {
+			return nil, err
+		}
+		if whenUnix > 0 {
+			m.When = time.Unix(whenUnix, 0).UTC()
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// searchSQL builds the statement Search runs. An empty matchExpr lists messages
+// by date without touching the full-text index.
+func searchSQL(q queryOptions, matchExpr string) (string, []interface{}) {
+	from := "tb_messages m"
 	var (
-		joins []string
 		where []string
 		args  []interface{}
 	)
@@ -239,15 +270,13 @@ func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary
 		return "?"
 	}
 
-	if q.ftsExpr != "" || q.query != "" {
-		match := q.ftsExpr
-		if match == "" {
-			match = ftsQuery(q.query)
-		}
-		if match != "" {
-			joins = append(joins, "JOIN tb_messages_fts fts ON fts.rowid = m.rowid")
-			where = append(where, fmt.Sprintf("tb_messages_fts MATCH %s", add(match)))
-		}
+	if matchExpr != "" {
+		// CROSS JOIN pins the full-text index as the outer loop. With a plain
+		// JOIN the planner may walk every message of the profile and run the
+		// whole MATCH again for each one, which turns a search that takes
+		// milliseconds into most of a minute on a large index.
+		from = "tb_messages_fts fts CROSS JOIN tb_messages m ON m.rowid = fts.rowid"
+		where = append(where, fmt.Sprintf("tb_messages_fts MATCH %s", add(matchExpr)))
 	}
 	if q.profile != "" {
 		where = append(where, fmt.Sprintf("m.profile = %s", add(q.profile)))
@@ -281,11 +310,7 @@ func (s *sqliteStore) Search(ctx context.Context, q queryOptions) ([]MailSummary
 SELECT m.profile, m.message_id, m.folder, m.subject, m.sender, m.snippet, m.search_text, m.when_ts, m.date_str, m.account,
        COALESCE(m.recipients,''), COALESCE(m.list_id,''), COALESCE(m.in_reply_to,''),
        COALESCE(m.references_hdr,''), COALESCE(m.reply_to,'')
-FROM tb_messages m
-`
-	if len(joins) > 0 {
-		query += strings.Join(joins, "\n") + "\n"
-	}
+FROM ` + from + "\n"
 	if len(where) > 0 {
 		query += "WHERE " + strings.Join(where, " AND ") + "\n"
 	}
@@ -297,27 +322,7 @@ FROM tb_messages m
 	if q.limit > 0 {
 		query += fmt.Sprintf("LIMIT %d\n", q.limit)
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []MailSummary
-	for rows.Next() {
-		var (
-			m        MailSummary
-			whenUnix int64
-		)
-		if err := rows.Scan(&m.Profile, &m.MessageID, &m.Folder, &m.Subject, &m.From, &m.Snippet, &m.Search, &whenUnix, &m.Date, &m.Account,
-			&m.Recipients, &m.ListID, &m.InReplyTo, &m.References, &m.ReplyTo); err != nil {
-			return nil, err
-		}
-		if whenUnix > 0 {
-			m.When = time.Unix(whenUnix, 0).UTC()
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return query, args
 }
 
 func ftsQuery(q string) string {

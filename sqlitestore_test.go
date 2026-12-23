@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -91,6 +92,50 @@ func TestSQLiteURIPathKeepsShareNamesOutOfTheHost(t *testing.T) {
 	} {
 		if got := sqliteURIPath(c.path, c.vol); got != c.want {
 			t.Errorf("sqliteURIPath(%q, %q) = %q, want %q", c.path, c.vol, got, c.want)
+		}
+	}
+}
+
+// A plain JOIN lets the planner walk every message and rerun the full-text
+// match for each one. Results stay correct, so only the plan shows the fault.
+func TestSQLiteSearchDrivesFromFullTextIndex(t *testing.T) {
+	t.Parallel()
+
+	store, err := openSQLiteStore(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatalf("openSQLiteStore(): %v", err)
+	}
+	defer store.Close()
+
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for name, q := range map[string]queryOptions{
+		"profile": {profile: "p1", limit: 20},
+		"folders": {profile: "p1", folderPrefixes: []string{"INBOX"}, limit: 20},
+		"account": {profile: "p1", account: "alice@example.test"},
+		"window":  {profile: "p1", since: since, till: since.AddDate(1, 0, 0), limit: 20},
+		"sender":  {profile: "p1", sender: "bob"},
+	} {
+		q.ftsExpr = ftsExpression("invoice", "AND", false)
+		query, args := searchSQL(q, q.ftsExpr)
+		rows, err := store.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("%s: explain: %v", name, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatalf("%s: scan plan: %v", name, err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: plan rows: %v", name, err)
+		}
+		rows.Close()
+		if len(plan) < 2 || !strings.HasPrefix(plan[0], "SCAN fts ") || !strings.HasPrefix(plan[1], "SEARCH m USING INTEGER PRIMARY KEY") {
+			t.Errorf("%s: full-text index is not the outer loop:\n%s", name, strings.Join(plan, "\n"))
 		}
 	}
 }
