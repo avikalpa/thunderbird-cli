@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/mail"
@@ -150,10 +151,18 @@ func filterAuthHeaders(headers []string, subject string, limit int) []string {
 }
 
 func openAccountIMAP(account sendAccountConfig) (*client.Client, func(), error) {
-	imapClient, err := dialIMAP(account.Incoming)
+	return openAccountIMAPContext(context.Background(), account)
+}
+
+func openAccountIMAPContext(ctx context.Context, account sendAccountConfig) (*client.Client, func(), error) {
+	imapClient, err := dialIMAPContext(ctx, account.Incoming)
 	if err != nil {
 		addr := fmt.Sprintf("%s:%d", account.Incoming.Hostname, account.Incoming.Port)
 		return nil, nil, fmt.Errorf("connect IMAP %s: %w", addr, err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = imapClient.Logout()
+		return nil, nil, err
 	}
 	cleanup := func() { _ = imapClient.Logout() }
 	switch directSendProvider(account) {

@@ -71,6 +71,27 @@ func TestExtractOTPCode(t *testing.T) {
 			wantOK:  true,
 		},
 		{
+			name:    "four digit code in html paragraphs",
+			subject: "Sign in",
+			body:    htmlToText(`<html><body><p>Use the code below to sign in:</p><p>4829</p></body></html>`),
+			want:    "4829",
+			wantOK:  true,
+		},
+		{
+			name:    "four digit code in html heading",
+			subject: "Verify your account",
+			body:    htmlToText(`<html><body><div>Here is your 4-digit code to continue:</div><h1>4829</h1></body></html>`),
+			want:    "4829",
+			wantOK:  true,
+		},
+		{
+			name:    "prefers six digit standalone over earlier eight digit id",
+			subject: "Notification",
+			body:    "Request #12345678. Enter 482913 to continue.",
+			want:    "482913",
+			wantOK:  true,
+		},
+		{
 			name:    "no code present",
 			subject: "Weekly summary",
 			body:    "Nothing to enter here.",
@@ -214,20 +235,33 @@ func TestWaitCodeValidationErrorsWrapSearchFailed(t *testing.T) {
 
 func TestListIMAPAccountsMultiple(t *testing.T) {
 	dir := t.TempDir()
-	prefs := `user_pref("mail.accountmanager.accounts", "account1,account2,account3");
+	prefs := `user_pref("mail.accountmanager.accounts", "account1,account2,account3,account4");
+user_pref("mail.accountmanager.defaultaccount", "account1");
+user_pref("mail.smtp.defaultserver", "smtp1");
 user_pref("mail.account.account1.server", "server1");
 user_pref("mail.account.account1.identities", "id1");
 user_pref("mail.identity.id1.useremail", "alice@example.test");
+user_pref("mail.identity.id1.smtpServer", "smtp1");
+user_pref("mail.server.server1.type", "imap");
 user_pref("mail.server.server1.hostname", "imap1.example.test");
 user_pref("mail.server.server1.port", 993);
-user_pref("mail.server.server1.userName", "alice");
+user_pref("mail.server.server1.userName", "alice@example.test");
+user_pref("mail.server.server1.oauth2.issuer", "login.yahoo.com");
+user_pref("mail.smtpserver.smtp1.hostname", "smtp1.example.test");
+user_pref("mail.smtpserver.smtp1.port", 465);
+user_pref("mail.smtpserver.smtp1.username", "alice@example.test");
+user_pref("mail.smtpserver.smtp1.oauth2.issuer", "login.yahoo.com");
 user_pref("mail.account.account2.server", "server2");
 user_pref("mail.account.account2.identities", "id2");
 user_pref("mail.identity.id2.useremail", "bob@example.test");
+user_pref("mail.server.server2.type", "imap");
 user_pref("mail.server.server2.hostname", "imap2.example.test");
 user_pref("mail.server.server2.port", 993);
 user_pref("mail.server.server2.userName", "bob");
 user_pref("mail.account.account3.server", "server1");
+user_pref("mail.account.account4.server", "server4");
+user_pref("mail.server.server4.type", "none");
+user_pref("mail.server.server4.hostname", "Local Folders");
 `
 	if err := os.WriteFile(filepath.Join(dir, "prefs.js"), []byte(prefs), 0o600); err != nil {
 		t.Fatalf("write prefs: %v", err)
@@ -237,10 +271,16 @@ user_pref("mail.account.account3.server", "server1");
 		t.Fatalf("listIMAPAccounts: %v", err)
 	}
 	if len(accts) != 2 {
-		t.Fatalf("expected 2 deduplicated IMAP accounts, got %d", len(accts))
+		t.Fatalf("expected 2 deduplicated IMAP accounts (excluding Local Folders), got %d: %+v", len(accts), accts)
 	}
 	if accts[0].Incoming.Hostname != "imap1.example.test" || accts[1].Incoming.Hostname != "imap2.example.test" {
 		t.Fatalf("unexpected accounts: %+v", accts)
+	}
+	if accts[0].Outgoing.Username != "alice@example.test" {
+		t.Fatalf("expected OAuth account Outgoing.Username populated, got %q", accts[0].Outgoing.Username)
+	}
+	if accts[1].Outgoing.Hostname != "smtp1.example.test" {
+		t.Fatalf("expected default SMTP server fallback on account2, got %q", accts[1].Outgoing.Hostname)
 	}
 }
 

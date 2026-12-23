@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -43,10 +44,11 @@ type waitCodeOptions struct {
 }
 
 var (
-	contextualOTPRe  = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b[^A-Za-z0-9\r\n]{0,24}(?:is\s*[:=]?\s*)?([A-Za-z0-9]{4,10})\b`)
-	codeKeywordRe    = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b`)
-	standaloneLineRe = regexp.MustCompile(`^\s*(\d{4,8})\s*$`)
-	standaloneOTPRe  = regexp.MustCompile(`\b(\d{6,8})\b`)
+	contextualOTPRe    = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b[^A-Za-z0-9\r\n]{0,24}(?:is\s*[:=]?\s*)?([A-Za-z0-9]{4,10})\b`)
+	codeKeywordRe      = regexp.MustCompile(`(?i)\b(?:sign[- ]?in\s+code|verification\s+code|security\s+code|login\s+code|one[- ]?time\s+(?:code|passcode|password)|passcode|otp|pin|code)\b`)
+	standaloneLineRe   = regexp.MustCompile(`^\s*(\d{4,8})\s*$`)
+	standaloneSixOTPRe = regexp.MustCompile(`\b(\d{6})\b`)
+	standaloneOTPRe    = regexp.MustCompile(`\b(\d{6,8})\b`)
 )
 
 func hasDigit(s string) bool {
@@ -94,6 +96,11 @@ func extractOTPCode(subject, body string, custom *regexp.Regexp) (string, bool) 
 				}
 				break
 			}
+		}
+	}
+	for _, src := range []string{subject, body} {
+		if m := standaloneSixOTPRe.FindStringSubmatch(src); len(m) > 1 {
+			return strings.TrimSpace(m[1]), true
 		}
 	}
 	for _, src := range []string{subject, body} {
@@ -174,8 +181,10 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 		interval = 3 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
+	pollCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	for {
-		msgs, err := poll(ctx)
+		msgs, err := poll(pollCtx)
 		if err != nil {
 			if errors.Is(err, errWaitStale) || errors.Is(err, errWaitSearchFailed) {
 				return "", err
@@ -302,9 +311,14 @@ func listIMAPAccounts(profile Profile) ([]sendAccountConfig, error) {
 	}
 	var out []sendAccountConfig
 	seen := map[string]bool{}
-	for _, accountID := range accountIDs {
+	defaultAccount := strings.TrimSpace(prefs["mail.accountmanager.defaultaccount"])
+	for _, accountID := range orderedAccounts(accountIDs, defaultAccount) {
 		serverID := strings.TrimSpace(prefs[fmt.Sprintf("mail.account.%s.server", accountID)])
 		if serverID == "" {
+			continue
+		}
+		serverType := strings.ToLower(strings.TrimSpace(prefs[fmt.Sprintf("mail.server.%s.type", serverID)]))
+		if serverType != "imap" {
 			continue
 		}
 		incoming := buildServerConfig(prefs, "mail.server", serverID)
@@ -320,17 +334,31 @@ func listIMAPAccounts(profile Profile) ([]sendAccountConfig, error) {
 		}
 		seen[key] = true
 		var identity identityConfig
+		var outgoing serverConfig
 		if ids := splitCSV(prefs[fmt.Sprintf("mail.account.%s.identities", accountID)]); len(ids) > 0 {
 			id := strings.TrimSpace(ids[0])
 			identity = identityConfig{
-				ID:    id,
-				Email: strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.useremail", id)]),
+				ID:         id,
+				Email:      strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.useremail", id)]),
+				FullName:   strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.fullName", id)]),
+				SMTPServer: strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.smtpServer", id)]),
+				SentFolder: strings.TrimSpace(prefs[fmt.Sprintf("mail.identity.%s.fcc_folder", id)]),
+			}
+			if identity.SMTPServer == "" {
+				identity.SMTPServer = strings.TrimSpace(prefs["mail.smtp.defaultserver"])
+			}
+			if identity.SMTPServer != "" {
+				outgoing = buildServerConfig(prefs, "mail.smtpserver", identity.SMTPServer)
+				if outgoing.Port == 0 {
+					outgoing.Port = defaultPort(outgoing.Hostname, false)
+				}
 			}
 		}
 		out = append(out, sendAccountConfig{
 			Profile:  profile,
 			Identity: identity,
 			Incoming: incoming,
+			Outgoing: outgoing,
 		})
 	}
 	return out, nil
@@ -384,18 +412,32 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 	}
 
 	if len(sendAccts) > 0 {
-		return waitForCode(ctx, func(context.Context) ([]MailSummary, error) {
+		return waitForCode(ctx, func(pollCtx context.Context) ([]MailSummary, error) {
+			type acctResult struct {
+				msgs []MailSummary
+				err  error
+			}
+			results := make([]acctResult, len(sendAccts))
+			var wg sync.WaitGroup
+			for i, sa := range sendAccts {
+				wg.Add(1)
+				go func(idx int, acct sendAccountConfig) {
+					defer wg.Done()
+					mailboxes := defaultAuthcheckMailboxes(acct)
+					if opts.Folder != "" {
+						mailboxes = []string{opts.Folder}
+					}
+					msgs, pErr := pollIMAPForCode(pollCtx, acct, mailboxes, opts)
+					results[idx] = acctResult{msgs: msgs, err: pErr}
+				}(i, sa)
+			}
+			wg.Wait()
 			var all []MailSummary
-			for _, sa := range sendAccts {
-				mailboxes := defaultAuthcheckMailboxes(sa)
-				if opts.Folder != "" {
-					mailboxes = []string{opts.Folder}
+			for _, r := range results {
+				if r.err != nil {
+					return nil, r.err
 				}
-				msgs, pErr := pollIMAPForCode(sa, mailboxes, opts)
-				if pErr != nil {
-					return nil, pErr
-				}
-				all = append(all, msgs...)
+				all = append(all, r.msgs...)
 			}
 			return all, nil
 		}, opts)
@@ -465,8 +507,8 @@ func (a *App) pollLocalForCode(ctx context.Context, profile Profile, acctScope a
 	return hits, nil
 }
 
-func pollIMAPForCode(account sendAccountConfig, mailboxes []string, opts waitCodeOptions) ([]MailSummary, error) {
-	imapClient, cleanup, err := openAccountIMAP(account)
+func pollIMAPForCode(ctx context.Context, account sendAccountConfig, mailboxes []string, opts waitCodeOptions) ([]MailSummary, error) {
+	imapClient, cleanup, err := openAccountIMAPContext(ctx, account)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
 	}
@@ -493,6 +535,12 @@ func pollIMAPForCode(account sendAccountConfig, mailboxes []string, opts waitCod
 	var lastErr error
 	searchedAny := false
 	for _, box := range mailboxes {
+		if err := ctx.Err(); err != nil {
+			if !searchedAny {
+				return nil, fmt.Errorf("%w: %v", errWaitSearchFailed, err)
+			}
+			return out, nil
+		}
 		if _, err := imapClient.Select(box, true); err != nil {
 			lastErr = err
 			continue

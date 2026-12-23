@@ -3684,10 +3684,28 @@ func isSkippedHTMLTag(name string) bool {
 	return false
 }
 
+func isBlockHTMLTag(name string) bool {
+	switch strings.ToLower(name) {
+	case "br", "p", "div", "li", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
+		"section", "article", "header", "footer", "table", "blockquote", "pre", "hr":
+		return true
+	}
+	return false
+}
+
 func htmlToText(htmlBody string) string {
 	z := html.NewTokenizer(strings.NewReader(htmlBody))
 	var b strings.Builder
 	skipDepth := 0
+	writeBreak := func() {
+		if b.Len() == 0 {
+			return
+		}
+		s := b.String()
+		if s[len(s)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+	}
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
@@ -3696,13 +3714,24 @@ func htmlToText(htmlBody string) string {
 		switch tt {
 		case html.StartTagToken:
 			tn, _ := z.TagName()
-			if isSkippedHTMLTag(string(tn)) {
+			name := string(tn)
+			if isSkippedHTMLTag(name) {
 				skipDepth++
+			} else if skipDepth == 0 && isBlockHTMLTag(name) {
+				writeBreak()
+			}
+		case html.SelfClosingTagToken:
+			tn, _ := z.TagName()
+			if skipDepth == 0 && isBlockHTMLTag(string(tn)) {
+				writeBreak()
 			}
 		case html.EndTagToken:
 			tn, _ := z.TagName()
-			if isSkippedHTMLTag(string(tn)) && skipDepth > 0 {
+			name := string(tn)
+			if isSkippedHTMLTag(name) && skipDepth > 0 {
 				skipDepth--
+			} else if skipDepth == 0 && isBlockHTMLTag(name) {
+				writeBreak()
 			}
 		case html.TextToken:
 			if skipDepth > 0 {
@@ -3711,14 +3740,24 @@ func htmlToText(htmlBody string) string {
 			t := strings.TrimSpace(string(z.Text()))
 			if t != "" {
 				if b.Len() > 0 {
-					b.WriteByte(' ')
+					s := b.String()
+					if s[len(s)-1] != '\n' && s[len(s)-1] != ' ' {
+						b.WriteByte(' ')
+					}
 				}
 				b.WriteString(t)
 			}
 		}
 	}
-	words := strings.Fields(b.String())
-	return strings.Join(words, " ")
+	rawLines := strings.Split(b.String(), "\n")
+	var lines []string
+	for _, line := range rawLines {
+		words := strings.Fields(line)
+		if len(words) > 0 {
+			lines = append(lines, strings.Join(words, " "))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func truncate(s string, n int) string {

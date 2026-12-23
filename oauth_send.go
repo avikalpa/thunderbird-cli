@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -961,11 +962,21 @@ func appendSentMessagePassword(account sendAccountConfig, username, password str
 }
 
 func dialIMAP(server serverConfig) (*client.Client, error) {
+	return dialIMAPContext(context.Background(), server)
+}
+
+func dialIMAPContext(ctx context.Context, server serverConfig) (*client.Client, error) {
 	addr := net.JoinHostPort(server.Hostname, strconv.Itoa(server.Port))
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case server.SocketType == socketTypeStartTLS:
-		imapClient, err := client.Dial(addr)
+		imapClient, err := client.New(conn)
 		if err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 		if err := imapClient.StartTLS(&tls.Config{ServerName: server.Hostname}); err != nil {
@@ -974,9 +985,24 @@ func dialIMAP(server serverConfig) (*client.Client, error) {
 		}
 		return imapClient, nil
 	case server.SocketType == socketTypePlain:
-		return client.Dial(addr)
+		imapClient, err := client.New(conn)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return imapClient, nil
 	default:
-		return client.DialTLS(addr, &tls.Config{ServerName: server.Hostname})
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: server.Hostname})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		imapClient, err := client.New(tlsConn)
+		if err != nil {
+			_ = tlsConn.Close()
+			return nil, err
+		}
+		return imapClient, nil
 	}
 }
 
