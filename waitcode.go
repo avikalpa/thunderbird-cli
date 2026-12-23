@@ -168,6 +168,85 @@ func isAddrChar(b byte) bool {
 		b == '.' || b == '_' || b == '-' || b == '+' || b == '@'
 }
 
+func findMatchingCode(msgs []MailSummary, opts waitCodeOptions) (string, bool) {
+	sorted := make([]MailSummary, len(msgs))
+	copy(sorted, msgs)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].When.After(sorted[j].When)
+	})
+	for _, m := range sorted {
+		if !matchesWaitCriteria(m, opts) {
+			continue
+		}
+		body := m.Body
+		if body == "" {
+			body = m.Snippet
+		}
+		if body == "" {
+			body = m.Search
+		}
+		if code, ok := extractOTPCode(m.Subject, body, opts.CodeRegex); ok {
+			return code, true
+		}
+	}
+	return "", false
+}
+
+func accountLabel(sa sendAccountConfig) string {
+	if sa.Identity.Email != "" {
+		return sa.Identity.Email
+	}
+	if sa.Incoming.Username != "" {
+		return sa.Incoming.Username
+	}
+	return sa.Incoming.Hostname
+}
+
+func pollIMAPAccounts(
+	pollCtx context.Context,
+	sendAccts []sendAccountConfig,
+	opts waitCodeOptions,
+	pollOne func(context.Context, sendAccountConfig, []string, waitCodeOptions) ([]MailSummary, error),
+) ([]MailSummary, error) {
+	type acctResult struct {
+		account string
+		msgs    []MailSummary
+		err     error
+	}
+	results := make([]acctResult, len(sendAccts))
+	var wg sync.WaitGroup
+	for i, sa := range sendAccts {
+		wg.Add(1)
+		go func(idx int, acct sendAccountConfig) {
+			defer wg.Done()
+			mailboxes := defaultAuthcheckMailboxes(acct)
+			if opts.Folder != "" {
+				mailboxes = []string{opts.Folder}
+			}
+			msgs, pErr := pollOne(pollCtx, acct, mailboxes, opts)
+			results[idx] = acctResult{account: accountLabel(acct), msgs: msgs, err: pErr}
+		}(i, sa)
+	}
+	wg.Wait()
+	var all []MailSummary
+	var failed []string
+	for _, r := range results {
+		if r.err != nil {
+			msg := strings.TrimPrefix(r.err.Error(), errWaitSearchFailed.Error()+": ")
+			failed = append(failed, fmt.Sprintf("%s: %s", r.account, msg))
+			continue
+		}
+		all = append(all, r.msgs...)
+	}
+	if len(failed) > 0 {
+		if _, ok := findMatchingCode(all, opts); ok {
+			return all, nil
+		}
+		return nil, fmt.Errorf("%w: %s", errWaitSearchFailed, strings.Join(failed, "; "))
+	}
+	return all, nil
+}
+
 // waitForCode polls until a matching message yields a code or the deadline
 // passes. A poll error immediately returns errWaitSearchFailed (or preserves
 // errWaitStale) so callers never mistake a broken or stale search for "no code".
@@ -191,23 +270,8 @@ func waitForCode(ctx context.Context, poll func(context.Context) ([]MailSummary,
 			}
 			return "", fmt.Errorf("%w: %v", errWaitSearchFailed, err)
 		}
-		sort.SliceStable(msgs, func(i, j int) bool {
-			return msgs[i].When.After(msgs[j].When)
-		})
-		for _, m := range msgs {
-			if !matchesWaitCriteria(m, opts) {
-				continue
-			}
-			body := m.Body
-			if body == "" {
-				body = m.Snippet
-			}
-			if body == "" {
-				body = m.Search
-			}
-			if code, ok := extractOTPCode(m.Subject, body, opts.CodeRegex); ok {
-				return code, nil
-			}
+		if code, ok := findMatchingCode(msgs, opts); ok {
+			return code, nil
 		}
 		timeoutErr := errWaitTimeout
 		if !opts.Since.IsZero() {
@@ -241,7 +305,7 @@ func runWaitCodeCLI(app *App, args []string) error {
 	query := cmd.String("query", "", "optional substring filter against subject/from/body")
 	folder := cmd.String("folder", "", "restrict to a specific folder")
 	mode := cmd.String("mode", "auto", "poll mode: auto, imap, or local")
-	since := cmd.String("since", "", "ignore messages older than this (default: 30s ago); accepts 5m, 1h, today, YYYY-MM-DD")
+	since := cmd.String("since", "", "ignore messages older than this (default: 5m ago); accepts 5m, 1h, today, YYYY-MM-DD")
 	timeout := cmd.Duration("timeout", 2*time.Minute, "maximum time to wait for a matching code")
 	interval := cmd.Duration("interval", 3*time.Second, "poll interval")
 	codeRegex := cmd.String("code-regex", "", "optional Go regex whose first capture group (or full match) is the code")
@@ -260,7 +324,7 @@ func runWaitCodeCLI(app *App, args []string) error {
 	}
 
 	now := time.Now()
-	sinceTime := now.Add(-30 * time.Second)
+	sinceTime := now.Add(-5 * time.Minute)
 	if strings.TrimSpace(*since) != "" {
 		t, err := parseTimeSpec(*since, now)
 		if err != nil {
@@ -413,33 +477,7 @@ func (a *App) waitCode(ctx context.Context, opts waitCodeOptions) (string, error
 
 	if len(sendAccts) > 0 {
 		return waitForCode(ctx, func(pollCtx context.Context) ([]MailSummary, error) {
-			type acctResult struct {
-				msgs []MailSummary
-				err  error
-			}
-			results := make([]acctResult, len(sendAccts))
-			var wg sync.WaitGroup
-			for i, sa := range sendAccts {
-				wg.Add(1)
-				go func(idx int, acct sendAccountConfig) {
-					defer wg.Done()
-					mailboxes := defaultAuthcheckMailboxes(acct)
-					if opts.Folder != "" {
-						mailboxes = []string{opts.Folder}
-					}
-					msgs, pErr := pollIMAPForCode(pollCtx, acct, mailboxes, opts)
-					results[idx] = acctResult{msgs: msgs, err: pErr}
-				}(i, sa)
-			}
-			wg.Wait()
-			var all []MailSummary
-			for _, r := range results {
-				if r.err != nil {
-					return nil, r.err
-				}
-				all = append(all, r.msgs...)
-			}
-			return all, nil
+			return pollIMAPAccounts(pollCtx, sendAccts, opts, pollIMAPForCode)
 		}, opts)
 	}
 

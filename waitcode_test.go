@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -312,5 +313,93 @@ func TestPollLocalForCodeRejectsStoppedClient(t *testing.T) {
 	})
 	if !errors.Is(err, errWaitStale) {
 		t.Fatalf("expected errWaitStale when mail client is not running, got %v", err)
+	}
+}
+
+func TestPollIMAPAccountsPartialFailure(t *testing.T) {
+	now := time.Now()
+	good := sendAccountConfig{
+		Identity: identityConfig{Email: "good@example.test"},
+		Incoming: serverConfig{Hostname: "imap-good.example.test", Username: "good@example.test"},
+	}
+	bad := sendAccountConfig{
+		Identity: identityConfig{Email: "bad@example.test"},
+		Incoming: serverConfig{Hostname: "imap-bad.example.test", Username: "bad@example.test"},
+	}
+	opts := waitCodeOptions{
+		From:  "noreply@service.test",
+		Since: now.Add(-5 * time.Minute),
+	}
+
+	// Code found in healthy account must win over a failing account.
+	msgs, err := pollIMAPAccounts(context.Background(), []sendAccountConfig{bad, good}, opts, func(_ context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+		if acct.Identity.Email == "bad@example.test" {
+			return nil, fmt.Errorf("%w: connection refused", errWaitSearchFailed)
+		}
+		return []MailSummary{{
+			From:    "Service <noreply@service.test>",
+			Subject: "Your sign-in code",
+			Body:    "Enter 482913 to sign in.",
+			When:    now,
+		}}, nil
+	})
+	if err != nil {
+		t.Fatalf("expected code from healthy account to succeed despite bad account, got error: %v", err)
+	}
+	code, ok := findMatchingCode(msgs, opts)
+	if !ok || code != "482913" {
+		t.Fatalf("expected code 482913, got %q (ok=%v)", code, ok)
+	}
+
+	// No code found + failing account must return errWaitSearchFailed naming the bad account.
+	_, err = pollIMAPAccounts(context.Background(), []sendAccountConfig{good, bad}, opts, func(_ context.Context, acct sendAccountConfig, _ []string, _ waitCodeOptions) ([]MailSummary, error) {
+		if acct.Identity.Email == "bad@example.test" {
+			return nil, fmt.Errorf("%w: connection refused", errWaitSearchFailed)
+		}
+		return nil, nil
+	})
+	if !errors.Is(err, errWaitSearchFailed) {
+		t.Fatalf("expected errWaitSearchFailed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "bad@example.test") {
+		t.Fatalf("expected error to name failing account, got %v", err)
+	}
+}
+
+func TestHTMLOnlySnippetAndPhraseMatch(t *testing.T) {
+	raw := strings.Join([]string{
+		"From: Updates <noreply@service.test>",
+		"To: Alex <alex@example.test>",
+		"Subject: Application status",
+		"Date: Mon, 23 Dec 2026 10:00:00 +0000",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		"<table><tr><td>Hi Alex,</td></tr></table><p>Your application was declined.</p>",
+	}, "\r\n")
+
+	sum, searchText, err := parseMessage(strings.NewReader(raw), "INBOX")
+	if err != nil {
+		t.Fatalf("parseMessage: %v", err)
+	}
+	wantSnippet := "Hi Alex, Your application was declined."
+	if sum.Snippet != wantSnippet {
+		t.Fatalf("parseMessage snippet = %q, want %q", sum.Snippet, wantSnippet)
+	}
+	if !strings.Contains(searchText, "hi alex, your application was declined.") {
+		t.Fatalf("expected flattened searchText for HTML-only mail, got %q", searchText)
+	}
+
+	fullSum, bodyText, err := parseMessageFull(strings.NewReader(raw), "INBOX")
+	if err != nil {
+		t.Fatalf("parseMessageFull: %v", err)
+	}
+	if fullSum.Snippet != wantSnippet {
+		t.Fatalf("parseMessageFull snippet = %q, want %q", fullSum.Snippet, wantSnippet)
+	}
+	if !strings.Contains(bodyText, "Hi Alex,\nYour application was declined.") {
+		t.Fatalf("expected parseMessageFull bodyText to preserve line breaks for OTP extraction, got %q", bodyText)
+	}
+	if !matchMessage(fullSum, bodyText, "alex, your application", "") {
+		t.Fatalf("expected matchMessage to match phrase split across HTML blocks")
 	}
 }

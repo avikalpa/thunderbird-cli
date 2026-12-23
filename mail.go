@@ -1232,7 +1232,15 @@ func matchMessage(summary MailSummary, bodyText, queryLower, messageID string) b
 		return strings.TrimSpace(summary.MessageID) == strings.TrimSpace(messageID)
 	}
 	blob := strings.ToLower(strings.Join([]string{summary.Subject, summary.From, bodyText}, " "))
-	return strings.Contains(blob, queryLower)
+	if strings.Contains(blob, queryLower) {
+		return true
+	}
+	flatQuery := strings.Join(strings.Fields(queryLower), " ")
+	if flatQuery == "" {
+		return false
+	}
+	flatBlob := strings.Join(strings.Fields(blob), " ")
+	return strings.Contains(flatBlob, flatQuery)
 }
 
 func (a *App) search(query, profileName, folderLike, accountEmail string, limit int, raw bool, since, till time.Time, refresh bool, fullRescan bool, fuzzy bool) error {
@@ -3419,8 +3427,12 @@ func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
 	if bodyText == "" {
 		bodyText = alt
 	}
-	snippet := firstNonEmptyLine(bodyText)
-	searchText := strings.ToLower(strings.Join([]string{subject, from, dateHeader, bodyText}, " "))
+	snippet := snippetFromBody(plain, alt)
+	searchBody := bodyText
+	if plain == "" {
+		searchBody = strings.Join(strings.Fields(alt), " ")
+	}
+	searchText := strings.ToLower(strings.Join([]string{subject, from, dateHeader, searchBody}, " "))
 	to, _ := decode.DecodeHeader(msg.Header.Get("To"))
 	cc, _ := decode.DecodeHeader(msg.Header.Get("Cc"))
 	return MailSummary{
@@ -3486,7 +3498,7 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		Recipients: strings.TrimSpace(strings.TrimSuffix(toClean+", "+ccClean, ", ")),
 		Date:       when,
 		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
-		Snippet:    firstNonEmptyLine(bodyText),
+		Snippet:    snippetFromBody(plain, alt),
 		When:       whenTime,
 	}, bodyText, nil
 }
@@ -3592,6 +3604,13 @@ func firstNonEmptyLine(body string) string {
 		}
 	}
 	return ""
+}
+
+func snippetFromBody(plain, alt string) string {
+	if plain != "" {
+		return firstNonEmptyLine(plain)
+	}
+	return truncate(strings.Join(strings.Fields(alt), " "), 160)
 }
 
 func extractText(h mail.Header, body []byte) (plain string, fallback string) {
