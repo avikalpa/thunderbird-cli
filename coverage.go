@@ -28,8 +28,8 @@ const (
 
 	coverageVerified   = "verified"
 	coverageUnverified = "unverified"
-	// coveragePartial: complete except for unreadable mail that the operator
-	// has accepted by name.
+	// coveragePartial: complete except for mail that the operator has accepted
+	// by name as unreadable or headers only.
 	coveragePartial = "partial"
 )
 
@@ -39,7 +39,8 @@ var errCoverageUnverified = errors.New("no match, and the search could not verif
 
 type coverageJSON struct {
 	// State is "verified" only when every folder in scope was indexed up to its
-	// current on-disk contents with nothing unreadable in it, AND the local
+	// current on-disk contents with nothing unreadable in it, no folder lists
+	// messages whose bodies are not on disk, AND the local
 	// mail store is known to be kept in step with the server (a running mail
 	// client, or a sync that worked).
 	State string `json:"state"`
@@ -51,6 +52,11 @@ type coverageJSON struct {
 	// Unreadable lists the folders in scope holding messages that could not be
 	// parsed, which no search can find.
 	Unreadable []unreadableFolder `json:"folders_with_unreadable_messages,omitempty"`
+	// HeadersOnly lists the folders in scope holding messages whose bodies are
+	// not all on disk, which were therefore not searched, and Next is the
+	// command that reports and fetches them.
+	HeadersOnly []headersOnlyFolder `json:"folders_without_bodies,omitempty"`
+	Next        string              `json:"next,omitempty"`
 	// Ingest says what this call did to the index before searching.
 	Ingest string `json:"ingest"`
 	// ServerSync says whether the local mail store is known to match the

@@ -184,6 +184,10 @@ func mailMain(args []string) {
 		// Alias for compose.
 		mailMain(append([]string{"compose"}, args[1:]...))
 		return
+	case "offline":
+		if err := runOfflineCLI(app, args[1:]); err != nil {
+			log.Fatalf("offline: %v", err)
+		}
 	case "index":
 		cmd := flag.NewFlagSet("index", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -621,6 +625,7 @@ func mailUsage() {
 	log.Println("  unified [--profile p] [--account/--ac email] [--limit N] [--query q] [--raw] [--sync] [--oldest] [--ignore-account a,b] [--ignore-folder x,y]  show a unified inbox list across accounts")
 	log.Println("  search <query> [--since/--ds YYYY-MM-DD] [--till/--dt YYYY-MM-DD] [--account/--ac email] [--to addr] [--folder name] [--refresh] [--full-rescan] [--raw] [--fuzzy]")
 	log.Println("  wait-code [--account email] [--to addr] [--from sender] [--query q] [--since spec] [--timeout 2m] [--interval 3s] [--mode auto|imap|local] [--code-regex re]")
+	log.Println("  offline [--profile p] [--account/--ac email] [--apply] [--marionette host:port]  report folders that have headers but no message bodies; --apply marks them for offline use and downloads them")
 	log.Println("  index [--profile p] [--folder f] [--account/--ac email] [--tail N]   prebuild cache for faster search")
 	log.Println("  fetch [--profile p] [--sync] [--prune] [--full] [--account/--ac email] [--folder f] [--max-messages N] [--tail N]  ingest mail into the configured cache backend")
 	log.Println("  sync [--profile p] [--timeout 90s] [--headless]  run Thunderbird/Betterbird sync without requiring a cache backend")
@@ -765,7 +770,7 @@ func (a *App) recent(folder, profileName, accountEmail string, limit int, query 
 	if len(messages) == 0 {
 		// Name the folders actually read: an empty result must never be
 		// confusable with having read the wrong mailbox.
-		fmt.Printf("No messages found in %s (%d folder(s): %s).\n", scope, len(boxes), describeFolders(boxes, 6))
+		printNothingFound(fmt.Sprintf("No messages found in %s (%d folder(s): %s).", scope, len(boxes), describeFolders(boxes, 6)), profile, accountEmail, folder)
 		return nil
 	}
 	sort.Slice(messages, func(i, j int) bool {
@@ -876,7 +881,7 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 		messages = append(messages, boxMessages...)
 	}
 	if len(messages) == 0 {
-		fmt.Println("No messages found.")
+		printNothingFound("No messages found.", profile, accountEmail, "")
 		return nil
 	}
 
@@ -1314,6 +1319,7 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 		return a.searchDirectWithRecipient(profile, query, folderLike, accountEmail, recipient, limit, raw, since, till, fuzzy)
 	}
 	var warnings []string
+	gaps := headersOnlyWarnings(profile, profileName, accountEmail, folderLike)
 	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
 		boxes = boxesInScope(boxes, acctScope)
 		if folderLike != "" {
@@ -1347,27 +1353,27 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 				profile:        profile.Name,
 			})
 			if fallbackErr == nil && len(fallbackHits) > 0 {
-				fmt.Println("No matches in the requested date range.")
+				fmt.Println(onlyWhatWasRead("No matches in the requested date range.", gaps))
 				scope := "outside the date filter"
 				if !since.IsZero() {
 					scope = "in the 90 days before --since (or after)"
 				}
 				fmt.Printf("Found %d matching message(s) %s. Best match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
-				for _, w := range warnings {
+				for _, w := range append(warnings, gaps...) {
 					fmt.Println(w)
 				}
 				return nil
 			}
 		}
-		fmt.Println("No matches.")
-		for _, w := range warnings {
+		fmt.Println(onlyWhatWasRead("No matches.", gaps))
+		for _, w := range append(warnings, gaps...) {
 			fmt.Println(w)
 		}
 		return nil
 	}
 	// The hits are for stdout; a script parsing them must not meet these.
-	for _, w := range warnings {
+	for _, w := range append(warnings, gaps...) {
 		log.Print(w)
 	}
 	return printHits(hits, limit, raw)
@@ -1383,6 +1389,7 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 		return err
 	}
 	warnings := staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)
+	gaps := headersOnlyWarnings(profile, profile.Name, accountEmail, folderLike)
 	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, fuzzy)
 	if err != nil {
 		return err
@@ -1391,22 +1398,22 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 		if !since.IsZero() || !till.IsZero() {
 			fallbackHits, fallbackErr := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, 3, time.Time{}, time.Time{}, fuzzy)
 			if fallbackErr == nil && len(fallbackHits) > 0 {
-				fmt.Println("No matches in the requested date range.")
+				fmt.Println(onlyWhatWasRead("No matches in the requested date range.", gaps))
 				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
-				for _, w := range warnings {
+				for _, w := range append(warnings, gaps...) {
 					fmt.Println(w)
 				}
 				return nil
 			}
 		}
-		fmt.Println("No matches.")
-		for _, w := range warnings {
+		fmt.Println(onlyWhatWasRead("No matches.", gaps))
+		for _, w := range append(warnings, gaps...) {
 			fmt.Println(w)
 		}
 		return nil
 	}
-	for _, w := range warnings {
+	for _, w := range append(warnings, gaps...) {
 		log.Print(w)
 	}
 	return printHits(hits, limit, raw)
@@ -3383,7 +3390,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	skips.report()
 	if thread {
 		if len(threadMsgs) == 0 {
-			fmt.Printf("No matches in %d folder(s): %s.\n", len(boxes), describeFolders(boxes, 6))
+			printNothingFound(fmt.Sprintf("No matches in %d folder(s): %s.", len(boxes), describeFolders(boxes, 6)), profile, accountEmail, folderLike)
 			return nil
 		}
 		sort.Slice(threadMsgs, func(i, j int) bool {
@@ -3400,7 +3407,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 			fmt.Println(strings.Repeat("-", 80))
 		}
 	} else if count == 0 {
-		fmt.Printf("No matches in %d folder(s): %s.\n", len(boxes), describeFolders(boxes, 6))
+		printNothingFound(fmt.Sprintf("No matches in %d folder(s): %s.", len(boxes), describeFolders(boxes, 6)), profile, accountEmail, folderLike)
 	}
 	return nil
 }

@@ -71,6 +71,51 @@ in the result. It is never reported as `verified`.
 One limit: a message with no separator line in the middle of a file is indistinguishable from
 the body of the message before it, so `tb` cannot count it.
 
+## `tb` says folders list messages without bodies
+
+```
+WARNING: 2 folder(s) list messages whose bodies are not all on disk; this search did not
+cover those: ImapMail/imap.example.com/Junk (12 listed, no bodies), ...
+Next: tb mail offline
+```
+
+A mail client downloads message headers for every IMAP folder, and bodies only for folders
+kept for offline use. `tb` searches the mailbox files, so a message that exists only as a
+header is not searched at all, not even by its subject. Junk, Trash and Bin folders are often
+left this way, and so are the folders of a newly added account. `tb` reports two cases:
+
+- **no bodies**: the client lists messages and the folder holds nothing on disk. This includes
+  a folder already marked for offline use whose download has not happened yet.
+- **not kept offline**: the folder holds some mail, but the client does not fetch new bodies.
+
+While such a folder is in scope, `tb q` does not report `verified` coverage, so an empty
+answer exits 3. `tb mail offline` lists them, together with empty folders that would get
+headers only and folders it leaves alone because they hold mail that is only on this computer.
+It changes nothing.
+
+To fix them, the client has to mark the folders and download them. `tb` asks it to through
+Marionette, the client's remote-control port, which is open only when the client is started
+for it:
+
+1. Close the mail client.
+2. Start it with `betterbird --marionette -remote-allow-system-access -profile <profile dir>`
+   (`thunderbird` takes the same flags).
+3. Run `tb mail offline --apply`, with `--account` to limit it to one account.
+4. When the downloads finish, close the client and start it again **without** those two flags.
+   While they are set, any program on the computer can drive the client.
+
+`--apply` marks every IMAP folder of the accounts in scope, empty ones included, so mail that
+arrives later comes with its body. Run it again after adding an account or a server folder.
+It refuses a client that has another profile open.
+
+Counts and folder flags are what the client last saved, which can be a little behind what its
+window shows. A folder whose download is part way through is not reported, because `tb` cannot
+tell how many bodies are still to come.
+
+If a folder should stay as it is, name it, exactly as the warning prints it, in
+`TB_ACCEPT_HEADERS_ONLY` (comma-separated for several). An empty answer then reports
+`coverage.state` as `partial` and exits 0. The folder stays listed in the result.
+
 ## `--sync` fails with "cannot sync: no GUI session in this shell"
 
 This is expected over plain SSH when no mail client is running to join. `tb` fails on purpose:

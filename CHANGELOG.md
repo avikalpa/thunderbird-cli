@@ -6,6 +6,17 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **A search says when a folder has headers and no message bodies.** IMAP
+  folders that are not kept for offline use hold headers only, and their
+  messages were never searched, yet an empty answer could report `verified`.
+  `tb q` now lists them in `coverage.folders_without_bodies`, sets
+  `coverage.next`, and exits 3 when nothing matched. `tb mail search`, `show`,
+  `recent` and `unified` warn and name the next command, and `tb wait-code`
+  counts such a folder as not searched in local mode. `tb mail offline` reports
+  them without changing anything; `tb mail offline --apply` has a client started
+  with Marionette mark them for offline use and download them.
+  `TB_ACCEPT_HEADERS_ONLY` accepts a folder by name.
+
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.

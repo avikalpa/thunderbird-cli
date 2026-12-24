@@ -150,6 +150,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		// cannot vouch for an empty answer.
 		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
 		cov.State = coverageUnverified
+		cov.checkBodies(profile, acctScope, offlineCommand(profileName, req.Account))
 		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
 	}
 
@@ -211,6 +212,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		cov.State = coverageUnverified
 	}
 	cov.addUnreadable(unreadable)
+	cov.checkBodies(profile, acctScope, offlineCommand(profileName, req.Account))
 
 	base := queryOptions{
 		folderPrefixes: acctScope.RelDirs,
@@ -488,12 +490,22 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 			emitErr = printSortedHits(hits, 0, true)
 			if cov.State != coverageVerified {
 				fmt.Printf("\nWARNING: coverage %s: %s. Other matching mail may exist.\n", cov.State, strings.Join(cov.Reasons, "; "))
+				if cov.Next != "" {
+					fmt.Printf("Next: %s\n", cov.Next)
+				}
 			}
 		case outcome == outcomeUnverified:
 			fmt.Printf("NO MATCH, BUT COVERAGE IS UNVERIFIED for %q in profile %s: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
-			fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+			if cov.Next == "" || len(cov.Reasons) > 1 {
+				fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+			} else {
+				fmt.Println("Do not treat this as \"the mail is not there\".")
+			}
+			if cov.Next != "" {
+				fmt.Printf("Next: %s\n", cov.Next)
+			}
 		case cov.State == coveragePartial:
-			fmt.Printf("No matches for %q in profile %s in the mail tb could read. Not covered, and accepted by TB_ACCEPT_UNREADABLE: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
+			fmt.Printf("No matches for %q in profile %s in the mail tb could read. Not covered, and accepted by name (TB_ACCEPT_UNREADABLE, TB_ACCEPT_HEADERS_ONLY): %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
 		default:
 			fmt.Printf("No matches for %q in profile %s (coverage verified: %d/%d folders indexed current, %s).\n", query, scope.Profile, cov.FoldersCurrent, cov.Folders, cov.ServerSync)
 			fmt.Println("Nothing was filtered out by folder: q searches every folder in scope, including Junk and Trash.")
