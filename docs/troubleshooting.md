@@ -53,10 +53,48 @@ separators the number is an estimate, taken from the `Message-ID` lines in it; t
 exact. Readable mail in the same folder is indexed as usual.
 
 While such a folder is in scope, `tb q` does not report `verified` coverage, so an empty answer
-exits 3. To repair it, open the folder's properties in the mail client and choose
-**Repair Folder**. For an IMAP folder this downloads it again from the server, so anything the
-server no longer has is lost from the local copy: copy the folder file somewhere safe first. The
-next `tb q` sees that the file changed and reads it again.
+exits 3.
+
+### Put the separator lines back
+
+```bash
+tb mail recover --folder 'ImapMail/imap.example.com/Trash'
+```
+
+This changes nothing. It lists the messages it can tell apart, each with its date, sender and
+subject, and any reason it cannot be sure. Read the list. Then close the mail client and run the
+same command with `--apply`:
+
+```bash
+tb mail recover --folder 'ImapMail/imap.example.com/Trash' --apply
+```
+
+`--apply` only adds bytes: a separator line before each message, and a `>` before each line that
+starts with `From `. It first copies the folder and its `.msf` index to
+`~/.local/state/tb/recover/` (or `--backup-dir`), then replaces the folder only if removing what
+it added gives back the original bytes and the reader sees the listed messages. The file keeps
+its date. The output prints the command that undoes it.
+
+It changes nothing when:
+
+- a message boundary is in doubt, for example headers that may be a copy quoted inside the
+  message before, or a MIME part that never closes (`state` is `cannot_prove`);
+- a mail client is running for the profile, holds the profile lock, or has the folder open;
+- the backup or a proof fails, or the folder changes during the run.
+
+A partial message at the very start of the file is left where it is, and `tb` keeps reporting
+it. `--apply` works on Linux only; the report works everywhere.
+
+The client's own index does not list the recovered messages, and compacting the folder could
+drop them, so keep the backup. On a local folder, **Repair Folder** then rebuilds the index from
+the file.
+
+### Or download it again
+
+Open the folder's properties in the mail client and choose **Repair Folder**. For an IMAP folder
+this downloads it again from the server, so anything the server no longer has is lost from the
+local copy: copy the folder file somewhere safe first. The next `tb q` sees that the file changed
+and reads it again.
 
 If you cannot or will not repair it, name the folder, exactly as the warning prints it, in
 `TB_ACCEPT_UNREADABLE` (comma-separated for several):

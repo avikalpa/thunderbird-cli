@@ -63,6 +63,8 @@ func main() {
 	case "q", "ask":
 		// The agent-facing entry point: one high-recall search over everything.
 		mailMain(append([]string{"q"}, os.Args[2:]...))
+	case "recover":
+		mailMain(append([]string{"recover"}, os.Args[2:]...))
 	case "reply":
 		mailMain(append([]string{"reply"}, os.Args[2:]...))
 	case "wait-code":
@@ -94,6 +96,7 @@ func usage() {
 	log.Println("  read      shorthand for: tb mail show ...")
 	log.Println("  find      shorthand for: tb mail search ...")
 	log.Println("  search    shorthand for: tb mail search ...")
+	log.Println("  recover   shorthand for: tb mail recover ... (mail lost to missing separator lines)")
 	log.Println()
 	log.Println("Examples:")
 	log.Println("  tb doctor")

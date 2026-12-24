@@ -13,7 +13,7 @@ import (
 var boolFlags = map[string]bool{
 	"--raw": true, "--no-fancy": true, "--refresh": true, "--full-rescan": true,
 	"--fuzzy": true, "--exact": true, "--sync": true, "--prune": true,
-	"--full": true, "--thread": true, "--open": true, "--send": true,
+	"--full": true, "--thread": true, "--open": true, "--send": true, "--apply": true,
 	"-h": true, "--help": true,
 }
 

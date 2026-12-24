@@ -154,7 +154,7 @@ type unreadableFolder struct {
 }
 
 func (u unreadableFolder) String() string {
-	return fmt.Sprintf("about %d message(s) (%s) in %s could not be read", u.Messages, byteSize(u.Bytes), u.Folder)
+	return fmt.Sprintf("about %d message(s) (%s) in %s could not be read (tb mail recover --folder %s reports what can be recovered)", u.Messages, byteSize(u.Bytes), u.Folder, shellQuote(u.Folder))
 }
 
 // acceptedUnreadable is the operator's list of folders whose damage is known

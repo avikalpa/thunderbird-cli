@@ -522,6 +522,27 @@ func mailMain(args []string) {
 		if err := app.authcheck(*profileName, *from, *to, *readAs, *subject, *body, *wait, boxes); err != nil {
 			exitSendCommand("authcheck", false, err)
 		}
+	case "recover":
+		cmd := flag.NewFlagSet("recover", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		folder := cmd.String("folder", "", "the folder to recover, as the warning names it")
+		apply := cmd.Bool("apply", false, "back the folder up and add the separator lines; without this nothing is written")
+		backupDir := cmd.String("backup-dir", "", "where to put the backup (default: under the tb state directory)")
+		asJSON := cmd.Bool("json", false, "force JSON output (the default when stdout is not a terminal)")
+		text := cmd.Bool("text", false, "force human-readable output")
+		cmd.Parse(args[1:])
+		if *folder == "" && len(cmd.Args()) > 0 {
+			*folder = cmd.Args()[0]
+		}
+		if err := app.recoverMail(recoverRequest{
+			Profile:   *profileName,
+			Folder:    *folder,
+			BackupDir: *backupDir,
+			Apply:     *apply,
+			JSON:      !*text && (wantJSON(*asJSON) || !stdoutIsTerminal()),
+		}); err != nil {
+			log.Fatalf("recover: %v", err)
+		}
 	case "move":
 		cmd := flag.NewFlagSet("move", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -630,6 +651,7 @@ func mailUsage() {
 	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP")
 	log.Println("  authcheck --from a@b --to c@d [--read-as x@y] [--wait 2m] [--mailboxes m1,m2]  send a test and print authentication headers from the receiving account")
 	log.Println("  move [--profile p] --account a@b --source-mailbox Junk --dest-mailbox INBOX [--message-id <id> | --subject s] [--limit N]  move matching remote IMAP mail")
+	log.Println("  recover --folder <name> [--apply]    recover mail that lost its separator lines; only reports unless --apply")
 	log.Println("  reply <query> | --message-id <id>  --body-file f [--from a@b] [--send] [--verify 60s]  reply in the right thread; prints a dry run unless --send")
 	log.Println("  credential set --scheme imap|smtp --host h --username u --password-stdin   store an account password in the profile (NSS-encrypted)")
 	log.Println("  credential list                      show which hosts have stored credentials (never the secrets)")

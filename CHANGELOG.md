@@ -6,6 +6,15 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb mail recover` gets back mail from a folder that lost its separator
+  lines.** Complete messages with no `From ` line between them were reported as
+  unreadable, and the only repair on offer could drop mail the server no longer
+  had. `tb mail recover --folder 'ImapMail/imap.example.com/Trash'` lists what
+  can be told apart and changes nothing. With `--apply` it backs up the folder
+  and its index, adds the separators, escapes body lines that start with
+  `From `, proves the edit can be undone to the original bytes, and keeps the
+  file date. It refuses while a mail client holds the folder, or when a message
+  boundary is in doubt. The "could not be read" warning now names the command.
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.
