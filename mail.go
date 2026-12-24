@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,6 +81,9 @@ type MailSummary struct {
 	References      string
 	ReplyTo         string
 	Attachments     []attachmentInfo
+	// BodyMissing says why there is no body to show (parseMessageFull,
+	// hydrateMessages).
+	BodyMissing string
 	// AlsoIn lists the other folders holding the same Message-ID, so a message
 	// delivered to several accounts collapses to one result.
 	AlsoIn []string
@@ -3381,6 +3385,13 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		_ = f.Close()
 	}
 	skips.report()
+	missed := count == 0
+	if thread {
+		missed = len(threadMsgs) == 0
+	}
+	if missed && messageID != "" && printIndexedOnly(profile, messageID, boxes, folderLike != "" || accountEmail != "") {
+		return nil
+	}
 	if thread {
 		if len(threadMsgs) == 0 {
 			fmt.Printf("No matches in %d folder(s): %s.\n", len(boxes), describeFolders(boxes, 6))
@@ -3485,6 +3496,13 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 	if bodyText == "" {
 		bodyText = alt
 	}
+	var bodyMissing string
+	if strings.TrimSpace(bodyText) == "" {
+		bodyMissing = bodyNoText
+		if len(bytes.TrimSpace(bodyBytes)) == 0 {
+			bodyMissing = bodyNotStored
+		}
+	}
 	toClean := strings.TrimSpace(to)
 	ccClean := strings.TrimSpace(cc)
 	replyToClean := strings.TrimSpace(replyTo)
@@ -3500,8 +3518,17 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
 		Snippet:    snippetFromBody(plain, alt),
 		When:       whenTime,
+
+		BodyMissing: bodyMissing,
 	}, bodyText, nil
 }
+
+const (
+	bodyNotStored = "no stored body: the mail file holds only this message's headers"
+	bodyNoText    = "no text to show: the stored message has no readable plain-text or HTML part"
+	bodyNotOnDisk = "no stored body: the search index lists this message, but it was not found in a mail file tb could read " +
+		"(it may have been moved or deleted since it was indexed, or the file is damaged)"
+)
 
 func parseDateFlexible(dateHeader string) (time.Time, bool) {
 	if dateHeader == "" {
@@ -3592,7 +3619,33 @@ func printFullMessage(m MailSummary, body string) {
 		fmt.Printf("Message-ID: %s\n", m.MessageID)
 	}
 	fmt.Println()
+	if strings.TrimSpace(body) == "" && m.BodyMissing != "" {
+		body = "(" + m.BodyMissing + ")"
+	}
 	fmt.Println(body)
+}
+
+// printIndexedOnly answers a read by Message-ID when no mail file holds the
+// message but the search index still lists it, which is how q can hit a message
+// that a scan of the folders cannot open. It prints what the index holds and
+// says the stored message is missing. It reports false when the index has no
+// such message in the folders the caller restricted the read to.
+func printIndexedOnly(profile Profile, messageID string, boxes []Mailbox, restricted bool) bool {
+	m, ok := indexedMessage(profile, messageID)
+	if !ok {
+		return false
+	}
+	if restricted && !slices.ContainsFunc(boxes, func(b Mailbox) bool { return b.Name == m.Folder }) {
+		return false
+	}
+	m.To, m.BodyMissing = m.Recipients, bodyNotOnDisk
+	printFullMessage(m, "")
+	if strings.TrimSpace(m.Search) != "" {
+		fmt.Println("\nSearch index text (a lower-cased copy kept for searching, not the stored message):")
+		fmt.Println(m.Search)
+	}
+	fmt.Println(strings.Repeat("-", 80))
+	return true
 }
 
 func firstNonEmptyLine(body string) string {
@@ -3804,18 +3857,27 @@ func byteSize(n int64) string {
 // instead of every mailbox in the profile. The order of the rest is kept, so
 // a stale or missing index entry still falls back to the full scan.
 func indexedFolderFirst(profile Profile, messageID string, boxes []Mailbox) []Mailbox {
+	m, ok := indexedMessage(profile, messageID)
+	if !ok {
+		return boxes
+	}
+	return preferFolder(boxes, m.Folder)
+}
+
+// indexedMessage returns the search index's row for a Message-ID.
+func indexedMessage(profile Profile, messageID string) (MailSummary, bool) {
 	store, err := openStore()
 	if err != nil {
-		return boxes
+		return MailSummary{}, false
 	}
 	defer store.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hits, err := store.Search(ctx, queryOptions{profile: profile.Name, messageID: strings.TrimSpace(messageID), limit: 1})
 	if err != nil || len(hits) == 0 {
-		return boxes
+		return MailSummary{}, false
 	}
-	return preferFolder(boxes, hits[0].Folder)
+	return hits[0], true
 }
 
 // preferFolder returns boxes with the mailbox named folder first.

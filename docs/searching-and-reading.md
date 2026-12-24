@@ -46,9 +46,22 @@ it prints JSON, and every result includes the command to read it:
   "message_id": "<...@helpdesk.example>",
   "subject": "Re: [Ticket 13421571] billing dispute ...",
   "date": "2026-07-23T11:07:51Z",
-  "read": "tb read --message-id \"<...@helpdesk.example>\""
+  "read": "tb read --message-id '<...@helpdesk.example>'"
 }
 ```
+
+Run the `read` line as printed. The sender chooses the Message-ID and it can hold `$`, quotes
+or backticks, so `tb` quotes it for the shell (POSIX quoting, or cmd.exe and PowerShell quoting
+on Windows). When you type an ID yourself, put it in single quotes.
+
+With `--body`, a message with no body to include carries a `body_missing` field that says why:
+the mail file holds only its headers, it has no plain-text or HTML part, or the search index
+still lists a message that `tb` did not find in the folder it records. In the last case `tb read`
+looks through the other folders too. If none holds the message, it prints the headers from the
+index, says that no body is stored, and prints the index's lower-cased search text under a label
+of its own. That text helps you see what the message said, but it is not the stored message.
+A rebuild that prunes (`tb mail fetch --prune`, or `tb search --full-rescan`) removes such index
+entries, so save anything you need from them first.
 
 Results also carry their scope: the profile, account, folders searched and the age of the cache.
 An empty result therefore tells you where `tb` looked, so "no matches" is never confused with

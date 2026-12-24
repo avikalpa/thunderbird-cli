@@ -599,6 +599,7 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 			}
 			if wantBody {
 				hits[idx].Body = truncate(strings.TrimSpace(body), maxChars)
+				hits[idx].BodyMissing = summary.BodyMissing
 			}
 			if wantAttachments {
 				if parsed, pErr := mail.ReadMessage(bytes.NewReader(raw)); pErr == nil {
@@ -606,10 +607,20 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 					hits[idx].Attachments = listAttachments(parsed.Header, partBody)
 				}
 			}
+			delete(ids, strings.TrimSpace(summary.MessageID))
 			remaining--
 		}
 		missing += remaining
 		_ = f.Close()
+	}
+	if wantBody {
+		// Whatever is still wanted was not read from its folder: say so on the
+		// message itself rather than leaving the body silently absent.
+		for _, ids := range want {
+			for _, idx := range ids {
+				hits[idx].BodyMissing = bodyNotOnDisk
+			}
+		}
 	}
 	if missing > 0 {
 		return fmt.Errorf("%d message(s) could not be read from disk", missing)

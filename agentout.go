@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -32,6 +33,8 @@ type messageJSON struct {
 	Profile   string `json:"profile,omitempty"`
 	// Body is present only when --body was requested.
 	Body string `json:"body,omitempty"`
+	// BodyMissing says why --body has nothing to include for this message.
+	BodyMissing string `json:"body_missing,omitempty"`
 	// Attachments is present only when --attachments was requested.
 	Attachments []attachmentInfo `json:"attachments,omitempty"`
 	// AlsoIn names the other account:folder pairs holding this same message.
@@ -101,9 +104,10 @@ func toMessageJSON(m MailSummary) messageJSON {
 		out.DateRaw = m.Date
 	}
 	if out.MessageID != "" {
-		out.Read = fmt.Sprintf("tb read --message-id %q", out.MessageID)
+		out.Read = "tb read --message-id " + shellArg(out.MessageID, runtime.GOOS)
 	}
 	out.Body = m.Body
+	out.BodyMissing = m.BodyMissing
 	out.Attachments = m.Attachments
 	out.AlsoIn = m.AlsoIn
 	if len(m.ImportanceWhy) > 0 {
@@ -112,6 +116,22 @@ func toMessageJSON(m MailSummary) messageJSON {
 		out.ImportanceWhy = m.ImportanceWhy
 	}
 	return out
+}
+
+// shellArg quotes s so the shell hands it to tb unchanged. A Message-ID is
+// chosen by whoever sent the mail and may hold $, backticks or quotes; inside
+// double quotes a shell expands those, which alters the ID and can run a
+// command.
+func shellArg(s, goos string) string {
+	if goos == "windows" {
+		// Double quotes work in both cmd.exe and PowerShell until the text
+		// holds something PowerShell expands; then use its literal quoting.
+		if !strings.ContainsAny(s, "$`\"") {
+			return `"` + s + `"`
+		}
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func toMessagesJSON(msgs []MailSummary) []messageJSON {
