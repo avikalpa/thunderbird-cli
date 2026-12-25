@@ -184,6 +184,19 @@ folder shows that it left your account. It is not proof that the recipient recei
 automated sends, look for evidence in Sent, and in the recipient's Inbox or Junk when you can,
 rather than trusting SMTP success alone.
 
+Read the exit status before concluding that something was never sent:
+
+| Exit | Meaning |
+|---|---|
+| `0` | The message is in the Sent folder, and its headers are printed. |
+| `1` | The Sent folder was searched to the end and holds no match. |
+| `2` | The check could not run or did not finish, so nothing is known about the message. |
+
+Only `1` means "not there", and only for the folder and account that the message names. It also
+lists other folders that look like Sent, which were not searched. Exit `2` covers a refused
+sign-in, a server that cannot be reached, a `--mailbox` that does not exist and a search that the
+server refused or never finished. Standard error says which.
+
 ## Testing how a provider judges your mail
 
 When you need to know what a receiving provider thinks of a message, for example whether it

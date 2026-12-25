@@ -6,6 +6,14 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb mail sentcheck` says "not found" only after a search that ran.** A Sent
+  folder that did not exist, a refused search or a dropped connection used to end
+  as `no sent message ... found`, which reads as "never sent". Exit `1` now means
+  the folder was searched to the end without a match. Exit `2` means the check
+  could not run or finish, and names the cause: sign-in, connection, missing
+  mailbox or search. A server that stops answering no longer hangs the command.
+  Scripts that treated every non-zero exit as "not sent" should test for `1`.
+  `tb mail sentcheck --from ops@example.test --subject "Invoice 12" --mailbox "Sent Items"`
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.

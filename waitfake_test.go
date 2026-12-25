@@ -44,6 +44,8 @@ type fakeBox struct {
 type fakeIMAP struct {
 	boxes []fakeBox
 	act   func(cmd, box string, session int) fakeAct
+	// noHits makes SEARCH match nothing; otherwise it matches every message.
+	noHits bool
 
 	port     int
 	mu       sync.Mutex
@@ -190,7 +192,9 @@ func (f *fakeIMAP) serve(conn net.Conn, session int) {
 		case "SEARCH":
 			fmt.Fprint(conn, "* SEARCH")
 			for i := range box.mails {
-				fmt.Fprintf(conn, " %d", i+1)
+				if !f.noHits {
+					fmt.Fprintf(conn, " %d", i+1)
+				}
 			}
 			fmt.Fprint(conn, "\r\n")
 		case "FETCH":
@@ -205,7 +209,13 @@ func (f *fakeIMAP) serve(conn net.Conn, session int) {
 				f.mu.Lock()
 				f.log = append(f.log, fmt.Sprintf("BODY %s %d", box.name, seq))
 				f.mu.Unlock()
-				fmt.Fprintf(conn, "* %d FETCH (INTERNALDATE \"%s\" BODY[] {%d}\r\n%s)\r\n", seq, date, len(m.raw), m.raw)
+				// Answer under the section name that was asked for.
+				section := "BODY[]"
+				if _, after, ok := strings.Cut(rest, "BODY.PEEK["); ok {
+					asked, _, _ := strings.Cut(after, "]")
+					section = "BODY[" + asked + "]"
+				}
+				fmt.Fprintf(conn, "* %d FETCH (INTERNALDATE \"%s\" %s {%d}\r\n%s)\r\n", seq, date, section, len(m.raw), m.raw)
 				if act == actStallMid {
 					stall()
 					return

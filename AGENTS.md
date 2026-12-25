@@ -23,7 +23,7 @@
 - Preferred exact-read follow-up after recent-mail triage: `tb read --message-id '<...>'`.
 - A negative result is only evidence when the tool says what it searched. `tb` names the folders it read on an empty result and lists candidates for an unknown `--folder`; quote those in any "no such mail" conclusion.
 - `--sync` fails rather than degrading to the stale cache. Check `tb doctor`'s `Sync display path` before a time-sensitive hunt; over plain ssh `tb` joins a running Betterbird/Thunderbird session automatically.
-- Never conclude a send failed from a local Sent-folder read; the local mbox cache lags. Use `--verify` at send time or `tb mail sentcheck` afterwards. Re-sending off a stale read has already produced a duplicate to a live support ticket.
+- Never conclude a send failed from a local Sent-folder read; the local mbox cache lags. Use `--verify` at send time or `tb mail sentcheck` afterwards. Re-sending off a stale read has already produced a duplicate to a live support ticket. `sentcheck` exit `1` means the folder was searched and the message is not in it; exit `2` means nothing is known, so never report it as unsent.
 - Replies to a ticket or thread need `--in-reply-to` (and `--references` when you have the chain). Without them the receiving desk usually opens a new ticket.
 - Use `--body-file` for anything longer than a line; `--body` over ssh is quoting hell.
 - **Reply with `tb reply`, not hand-assembled headers.** It resolves the thread, answers the newest inbound message, and derives From/Subject/In-Reply-To/References itself. It **prints a dry run unless `--send`** — read that output before sending.
