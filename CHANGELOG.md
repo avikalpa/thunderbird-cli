@@ -6,6 +6,14 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb q --thread` no longer passes off a shared subject as a conversation.**
+  Two unrelated "Delivery status" messages came back as one thread. Reply headers
+  now decide membership; other messages with the subject are listed under
+  `same_subject`. `tb reply <query>` picks its target the same way, so it no
+  longer answers a stranger who used the same subject.
+- **A long thread keeps the message you searched for.** The default `--limit`
+  kept the oldest messages and could drop the matching reply without saying so.
+  It now keeps the match and the newest others, and reports how many it left out.
 - **The first search of a profile keeps your filters.** While the index was
   empty, or when searching it failed, `tb q` scanned the mail files and ignored
   `--from`, `--thread` and `--important`, so `tb q invoice --from

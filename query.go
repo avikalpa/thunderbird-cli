@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/mail"
 	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -328,6 +329,8 @@ type queryExtras struct {
 	// scanned holds the folders read when the hits came from the mail files
 	// and not from the index.
 	scanned []Mailbox
+	// sameSubject holds what shares a thread's subject but not the thread.
+	sameSubject []MailSummary
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
@@ -358,7 +361,8 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 			// Nothing is in the index to expand from.
 			expand = a.expandThreadDirect
 		}
-		expanded, tErr := expand(profile, hits[0])
+		top := hits[0]
+		expanded, unlinked, tErr := expand(profile, top)
 		if len(expanded) > 1 {
 			threaded = true
 			hits = expanded
@@ -367,13 +371,34 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 				note += "; " + set + " chose the top hit and do not narrow the thread"
 			}
 			notes = append(notes, note)
+			if req.Limit > 0 && len(hits) > req.Limit {
+				hits = cutThread(hits, top.MessageID, req.Limit)
+				notes = append(notes, fmt.Sprintf("--limit %d keeps the message that matched and the newest others of the thread, %d omitted; raise --limit to see them", req.Limit, len(expanded)-len(hits)))
+			}
+		} else if normalizeSubject(top.Subject) == "" {
+			notes = append(notes, "the top hit has no subject to search by, so its thread was not expanded")
+		} else if tErr == nil {
+			notes = append(notes, "no other message is linked to the top hit by reply headers, so these results are search matches, not one conversation")
+		}
+		// What is already listed as a result is not listed twice.
+		unlinked = slices.DeleteFunc(unlinked, func(m MailSummary) bool {
+			return slices.ContainsFunc(hits, func(h MailSummary) bool { return sameMessageID(h.MessageID, m.MessageID) })
+		})
+		if total := len(unlinked); total > 0 {
+			note := fmt.Sprintf("%d other message(s) share the subject, but no reply header links them to the thread; they are listed under same_subject, not as results", total)
+			if req.Limit > 0 && total > req.Limit {
+				unlinked = unlinked[total-req.Limit:]
+				note += fmt.Sprintf(" (the newest %d only)", req.Limit)
+			}
+			notes = append(notes, note)
+			extra.sameSubject = unlinked
 		}
 		if tErr != nil {
 			notes = append(notes, fmt.Sprintf("thread expansion failed or is incomplete: %v", tErr))
 		}
 	}
 
-	if req.Limit > 0 && len(hits) > req.Limit {
+	if !threaded && req.Limit > 0 && len(hits) > req.Limit {
 		hits = hits[:req.Limit]
 	}
 
@@ -547,6 +572,9 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		if len(extra.otherAccounts) > 0 {
 			res.OtherAccounts = toMessagesJSON(extra.otherAccounts, extra.readProfile)
 		}
+		if len(extra.sameSubject) > 0 {
+			res.SameSubject = toMessagesJSON(extra.sameSubject, extra.readProfile)
+		}
 		emitErr = emitJSON(res)
 	} else {
 		for _, n := range notes {
@@ -570,6 +598,10 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		if len(hits) == 0 && len(extra.otherAccounts) > 0 {
 			fmt.Println("\nMatching mail indexed under OTHER accounts (NOT results):")
 			_ = printSortedHits(extra.otherAccounts, 0, true)
+		}
+		if len(extra.sameSubject) > 0 {
+			fmt.Println("\nSame subject, NOT linked to the thread by reply headers (NOT results):")
+			_ = printSortedHits(extra.sameSubject, 0, true)
 		}
 		if len(hits) == 0 && len(extra.outside) > 0 {
 			fmt.Println("\nOutside the requested date window (NOT results):")
@@ -697,19 +729,21 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 	return nil
 }
 
-// expandThread returns every message sharing the seed's normalised subject,
-// oldest first — the shape you want when someone "replied back" and the whole
-// exchange matters, not just the newest line.
-func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, error) {
+// expandThread returns the conversation seed belongs to, oldest first — the
+// shape you want when someone "replied back" and the whole exchange matters, not
+// just the newest line. Candidates are the messages sharing its normalised
+// subject; reply headers decide which of them are in the conversation, and the
+// rest are returned apart.
+func (a *App) expandThread(profile Profile, seed MailSummary) (thread, unlinked []MailSummary, err error) {
 	store, err := openStore()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer store.Close()
 
 	subject := normalizeSubject(seed.Subject)
 	if strings.TrimSpace(subject) == "" {
-		return []MailSummary{seed}, nil
+		return []MailSummary{seed}, nil, nil
 	}
 	candidates, err := store.Search(context.Background(), queryOptions{
 		ftsExpr: ftsExpression(subject, "AND", false),
@@ -719,19 +753,20 @@ func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, er
 	if err != nil {
 		return a.expandThreadDirect(profile, seed)
 	}
-	return threadOf(seed, candidates), nil
+	thread, unlinked = threadOf(seed, candidates)
+	return thread, unlinked, nil
 }
 
 // expandThreadDirect is expandThread over the mail files. Like it, it covers the
 // whole profile. With an error, the thread holds what could be read.
-func (a *App) expandThreadDirect(profile Profile, seed MailSummary) ([]MailSummary, error) {
+func (a *App) expandThreadDirect(profile Profile, seed MailSummary) (thread, unlinked []MailSummary, err error) {
 	subject := normalizeSubject(seed.Subject)
 	if strings.TrimSpace(subject) == "" {
-		return []MailSummary{seed}, nil
+		return []MailSummary{seed}, nil, nil
 	}
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dirToAccount, _ := a.accountDirIndex(profile)
 	var candidates []MailSummary
@@ -742,40 +777,108 @@ func (a *App) expandThreadDirect(profile Profile, seed MailSummary) ([]MailSumma
 		if err != nil {
 			unread = append(unread, box.Name)
 		}
-		// Filtered folder by folder, so only the thread is kept in memory.
+		// Filtered folder by folder, so only one subject is kept in memory.
 		msgs = slices.DeleteFunc(msgs, func(m MailSummary) bool { return normalizeSubject(m.Subject) != subject })
 		decorateMessages(msgs, profile.Name, account)
 		candidates = append(candidates, msgs...)
 	}
-	thread := threadOf(seed, candidates)
+	thread, unlinked = threadOf(seed, candidates)
 	if len(unread) > 0 {
-		return thread, fmt.Errorf("could not read %s", strings.Join(unread, ", "))
+		return thread, unlinked, fmt.Errorf("could not read %s", strings.Join(unread, ", "))
 	}
-	return thread, nil
+	return thread, unlinked, nil
 }
 
-// threadOf picks the candidates sharing seed's normalised subject, once each,
-// oldest first.
-func threadOf(seed MailSummary, candidates []MailSummary) []MailSummary {
+// threadOf splits the candidates sharing seed's normalised subject, once each
+// and oldest first, into those that reply headers connect to seed and those
+// that they do not. A shared subject alone proves nothing: automated mail
+// repeats it across unrelated matters. Two messages are connected when one names
+// the other, or both name a third, held here or not.
+func threadOf(seed MailSummary, candidates []MailSummary) (thread, unlinked []MailSummary) {
 	subject := normalizeSubject(seed.Subject)
-	var thread []MailSummary
-	seen := map[string]bool{}
+	// seed goes first: it is in its thread whatever the lookup returned.
+	all := []MailSummary{seed}
 	for _, c := range candidates {
-		if normalizeSubject(c.Subject) != subject {
-			continue
+		if normalizeSubject(c.Subject) == subject {
+			all = append(all, c)
 		}
-		id := strings.TrimSpace(c.MessageID)
-		if id != "" && seen[id] {
+	}
+
+	parent := map[string]string{}
+	var root func(string) string
+	root = func(id string) string {
+		p, ok := parent[id]
+		if !ok || p == id {
+			return id
+		}
+		parent[id] = root(p)
+		return parent[id]
+	}
+	// Every copy of a message is linked before any is judged: one copy may
+	// carry a header another lacks.
+	for _, m := range all {
+		own := bareMessageID(m.MessageID)
+		for _, ref := range headerMessageIDs(m.InReplyTo + " " + m.References) {
+			if a, b := root(own), root(ref); a != b {
+				parent[a] = b
+			}
+		}
+	}
+
+	want := root(bareMessageID(seed.MessageID))
+	seen := map[string]bool{}
+	for _, m := range all {
+		id := bareMessageID(m.MessageID)
+		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		thread = append(thread, c)
+		if root(id) == want {
+			thread = append(thread, m)
+		} else {
+			unlinked = append(unlinked, m)
+		}
 	}
-	if len(thread) == 0 {
-		return []MailSummary{seed}
+	for _, list := range [][]MailSummary{thread, unlinked} {
+		sort.SliceStable(list, func(i, j int) bool { return list[i].When.Before(list[j].When) })
 	}
-	sort.SliceStable(thread, func(i, j int) bool { return thread[i].When.Before(thread[j].When) })
-	return thread
+	return thread, unlinked
+}
+
+func bareMessageID(id string) string {
+	return strings.Trim(strings.TrimSpace(id), "<>")
+}
+
+func sameMessageID(a, b string) bool { return bareMessageID(a) == bareMessageID(b) }
+
+var bracketedID = regexp.MustCompile(`<([^<>\s]+)>`)
+
+// headerMessageIDs lists the Message-IDs an In-Reply-To or References value
+// names. Some clients write them without brackets; prose around an ID is not one.
+func headerMessageIDs(value string) []string {
+	var ids []string
+	for _, m := range bracketedID.FindAllStringSubmatch(value, -1) {
+		ids = append(ids, m[1])
+	}
+	if ids != nil {
+		return ids
+	}
+	for _, f := range strings.Fields(value) {
+		if strings.Contains(f, "@") {
+			ids = append(ids, strings.Trim(f, "<>,;"))
+		}
+	}
+	return ids
+}
+
+// cutThread keeps limit messages of a thread that is longer: the one that
+// matched, then the newest of the others, in the thread's order.
+func cutThread(thread []MailSummary, matched string, limit int) []MailSummary {
+	at := slices.IndexFunc(thread, func(m MailSummary) bool { return sameMessageID(m.MessageID, matched) })
+	if at < 0 || at >= len(thread)-limit {
+		return thread[len(thread)-limit:]
+	}
+	return append([]MailSummary{thread[at]}, thread[len(thread)-limit+1:]...)
 }
 
 // findByMessageID resolves one message by its exact identifier, preferring the

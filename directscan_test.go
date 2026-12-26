@@ -100,7 +100,7 @@ func TestDirectScanRanksByImportance(t *testing.T) {
 // result has to say that it did not narrow the rest.
 func TestDirectScanExpandsThread(t *testing.T) {
 	fx := newQueryFixture(t)
-	writeMbox(t, fx.inbox, scanMessage("r", "Clerk <clerk@office.example>", "Re: Locker request", scanDay.Add(time.Hour), "", "approved"))
+	writeMbox(t, fx.inbox, scanMessage("r", "Clerk <clerk@office.example>", "Re: Locker request", scanDay.Add(time.Hour), "In-Reply-To: <q@example.test>\r\n", "approved"))
 	writeMbox(t, fx.second,
 		scanMessage("q", "me@example.test", "Locker request", scanDay, "", "may I have one")+
 			scanMessage("x", "me@example.test", "Something else", scanDay, "", "unrelated"))
