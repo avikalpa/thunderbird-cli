@@ -19,6 +19,17 @@ This file is the second product surface after the README. It should tell a serio
   tb mail store --accept ImapMail/imap.example.com/Archive
   ```
 
+- **A search says when a folder has headers and no message bodies.** IMAP
+  folders that are not kept for offline use hold headers only, and their
+  messages were never searched, yet an empty answer could report `verified`.
+  `tb q` now lists them in `coverage.folders_without_bodies`, sets
+  `coverage.next`, and exits 3 when nothing matched. `tb mail search`, `show`,
+  `recent` and `unified` warn and name the next command, and `tb wait-code`
+  counts such a folder as not searched in local mode. `tb mail offline` reports
+  them without changing anything; `tb mail offline --apply` has a client started
+  with Marionette mark them for offline use and download them.
+  `TB_ACCEPT_HEADERS_ONLY` accepts a folder by name.
+
 - **`tb mail quota` shows how full each account is before mail starts
   bouncing.** For every IMAP account in the profile it reports the server's
   quota and the size of All Mail, Trash and Spam (every folder where there is

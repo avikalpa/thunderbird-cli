@@ -126,6 +126,12 @@ or not on evidence rather than on hope. JSON output carries:
   `unreadable_bytes` for each. No search can find those messages, so coverage is
   not `verified` while any are listed. See
   [Troubleshooting](troubleshooting.md#tb-says-messages-could-not-be-read).
+- `coverage.folders_without_bodies`: folders in scope listing messages whose
+  bodies are not all on disk, with `messages`, `problem` (`no_bodies` or
+  `not_kept_offline`) and `marked_for_offline_use` for each. Those messages
+  were not searched, so coverage is not `verified` while any are listed, and
+  `coverage.next` is the command that reports and fetches them. See
+  [Troubleshooting](troubleshooting.md#tb-says-folders-list-messages-without-bodies).
 - `outside_window`: when a date-bounded search has no hit inside the window,
   the nearest matches outside it. They are context, never results, and never
   counted.

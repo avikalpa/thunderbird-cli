@@ -73,6 +73,8 @@ Each of these guards against a mistake an automated search makes easily:
 
 - Start with `tb doctor`, so the agent knows what this machine can do.
 - Run `tb mail fetch --sync` before a time-sensitive hunt, so it searches fresh mail.
+- Run `tb mail offline` after adding an account. Folders that have headers and no message
+  bodies are not searched, and this lists them.
 - Look at `tb mail recent INBOX --raw` and `tb mail recent "Junk Mail" --raw` before trusting a
   guessed keyword. The reply may have come from a different sender under a different subject.
 - When `recent` shows the right message, open it with `tb mail show --message-id '<...>'`.
