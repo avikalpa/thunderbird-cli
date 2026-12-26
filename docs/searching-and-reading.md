@@ -273,6 +273,13 @@ profile. It scans the mailbox files directly, returns the hits, and leaves filli
 a separate step you choose to run. That gets you an answer now. Run `tb mail fetch` or
 `tb mail search --refresh` when you want repeated searches to stay fast.
 
+`tb q` answers the same way when the index is empty or searching it fails, with the same filters
+and ranking. The file scan cannot see encoded headers or bodies, so the result is marked
+`unverified`: an empty answer from it does not show that the mail is not there.
+
+A message without a readable date cannot be placed in a `--since`/`--till` window. When one
+appears among the results, the result says so.
+
 ## See also
 
 - [How tb stores and refreshes mail](storage-and-sync.md) for the cache, `--sync` and keeping it

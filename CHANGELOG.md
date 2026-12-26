@@ -6,6 +6,21 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **The first search of a profile keeps your filters.** While the index was
+  empty, or when searching it failed, `tb q` scanned the mail files and ignored
+  `--from`, `--thread` and `--important`, so `tb q invoice --from
+  billing@example.com` could return anyone's mail without saying so. The scan now
+  applies them, collapses copies of one message like the indexed search, and a
+  scan that replaces a failed index search is reported as `unverified`. A result
+  expanded by `--thread` says that `--from` and the date window did not narrow
+  the thread, and mail with no readable date inside `--since`/`--till` is pointed
+  out.
+- **The PostgreSQL store no longer ignores search words or `--from`.** It
+  returned mail regardless of them. It now refuses: `tb q` with search words
+  scans the mail files instead, while `tb reply <query>`, `tb wait-code --from`
+  and a `tb q` time-window listing with `--from` report the failure.
+- **The `sentcheck` retry hint can be pasted.** Its Message-ID, address and
+  profile are quoted like those of the `read` command.
 - **The `read` command in search results opens the message it names.** It used
   double quotes, so a shell expanded `$` in a Message-ID and the lookup found
   nothing; an ID holding `$(...)` or backticks was run as a command. The ID is

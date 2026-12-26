@@ -130,6 +130,16 @@ func readCommand(messageID, profile, goos string) string {
 	return command
 }
 
+// sentcheckCommand is the line that asks the server again whether a message is in
+// Sent, printed when a send could not be confirmed.
+func sentcheckCommand(from, messageID, profile, goos string) string {
+	command := "tb mail sentcheck " + shellFlag("from", from, goos) + " " + shellFlag("message-id", messageID, goos)
+	if profile != "" {
+		command += " " + shellFlag("profile", profile, goos)
+	}
+	return command
+}
+
 // shellFlag writes --name value so that the shell hands tb the value unchanged.
 // A Message-ID is chosen by whoever sent the mail and may hold $, backticks or
 // quotes, which a shell can expand or run.

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/mail"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,7 +55,7 @@ type queryRequest struct {
 func (a *App) agentQuery(req queryRequest) error {
 	query, profileName := req.Query, req.Profile
 	limit, since, till := req.Limit, req.Since, req.Till
-	asJSON, noRefresh := req.JSON, req.NoRefresh
+	noRefresh := req.NoRefresh
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
@@ -150,7 +151,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		// cannot vouch for an empty answer.
 		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
 		cov.State = coverageUnverified
-		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req)
+		return a.queryDirect(profile, acctScope, req, notes, cov)
 	}
 
 	// Local side: bring the index up to the mailbox files before trusting it.
@@ -262,7 +263,9 @@ func (a *App) agentQuery(req queryRequest) error {
 		found, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			notes = append(notes, fmt.Sprintf("store search failed (%v); scanned mailbox files directly", sErr))
-			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req)
+			cov.State = coverageUnverified
+			cov.Reasons = append(cov.Reasons, "the index search failed, and the direct file scan cannot see encoded headers or bodies")
+			return a.queryDirect(profile, acctScope, req, notes, cov)
 		}
 		if len(found) > 0 {
 			hits = found
@@ -322,6 +325,9 @@ type queryExtras struct {
 	otherAccounts []MailSummary
 	// readProfile is the --profile value the printed read commands carry.
 	readProfile string
+	// scanned holds the folders read when the hits came from the mail files
+	// and not from the index.
+	scanned []Mailbox
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
@@ -345,18 +351,35 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 		sortHits(hits, req.Query)
 	}
 
+	threaded := false
 	if req.Thread && len(hits) > 0 {
-		expanded, tErr := a.expandThread(profile, hits[0])
-		if tErr == nil && len(expanded) > 1 {
+		expand := a.expandThread
+		if extra.scanned != nil {
+			// Nothing is in the index to expand from.
+			expand = a.expandThreadDirect
+		}
+		expanded, tErr := expand(profile, hits[0])
+		if len(expanded) > 1 {
+			threaded = true
 			hits = expanded
-			notes = append(notes, fmt.Sprintf("expanded the top hit into its %d-message thread", len(expanded)))
-		} else if tErr != nil {
-			notes = append(notes, fmt.Sprintf("thread expansion failed: %v", tErr))
+			note := fmt.Sprintf("expanded the top hit into its %d-message thread", len(expanded))
+			if set := narrowingFlags(req); set != "" {
+				note += "; " + set + " chose the top hit and do not narrow the thread"
+			}
+			notes = append(notes, note)
+		}
+		if tErr != nil {
+			notes = append(notes, fmt.Sprintf("thread expansion failed or is incomplete: %v", tErr))
 		}
 	}
 
 	if req.Limit > 0 && len(hits) > req.Limit {
 		hits = hits[:req.Limit]
+	}
+
+	// A thread is not filtered by the window in the first place.
+	if note := undatedNote(hits, req.Since, req.Till); note != "" && !threaded {
+		notes = append(notes, note)
 	}
 
 	if req.WithBody || req.Attach {
@@ -376,7 +399,10 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 	// Report the real folder count. The cache query is not folder-scoped, so
 	// reporting 0 here would understate the scope and make an empty result look
 	// like it had searched nothing.
-	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
+	if extra.scanned != nil {
+		scope.Folders = len(extra.scanned)
+		scope.FolderNames = folderNames(extra.scanned, 8)
+	} else if boxes, bErr := a.listMailboxes(profile); bErr == nil {
 		scope.Folders = len(boxes)
 	}
 	if !req.Since.IsZero() {
@@ -416,34 +442,69 @@ func rankByImportance(hits []MailSummary, accounts map[string]bool) []MailSummar
 	return out
 }
 
-// queryDirect is the cold-cache path: scan the mailbox files themselves.
-func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON, req queryRequest) error {
+// queryDirect answers from the mailbox files themselves, when the index is empty
+// or cannot be searched. A caller cannot tell which path ran, so every option of
+// the request applies here too: the filters in the scan, the rest in the
+// finishQuery both paths share.
+func (a *App) queryDirect(profile Profile, acctScope accountScope, req queryRequest, notes []string, cov coverageJSON) error {
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
 	}
 	boxes = boxesInScope(boxes, acctScope)
 	dirToAccount, _ := a.accountDirIndex(profile)
-	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, req.Recipient, limit, since, till, true)
+	// Ranking by importance has to see every match, not the newest few in each
+	// folder.
+	perFolder := req.Limit
+	if req.Important {
+		perFolder = 0
+	}
+	hits, err := directSearchMailboxesFiltered(profile.Name, boxes, dirToAccount, req.Query, req.Sender, req.Recipient, perFolder, req.Since, req.Till, true)
 	if err != nil {
 		return err
 	}
-	hits = demoteNoise(hits)
-	sortHits(hits, query)
-	if limit > 0 && len(hits) > limit {
-		hits = hits[:limit]
+	if boxes == nil {
+		boxes = []Mailbox{} // still a scan, of no folders
 	}
-	if req.WithBody || req.Attach {
-		if err := a.hydrateMessages(profile, hits, req.BodyChars, req.WithBody, req.Attach); err != nil {
-			notes = append(notes, fmt.Sprintf("message hydration incomplete: %v", err))
+	return a.finishQuery(profile, req, hits, notes, "", "", queryExtras{coverage: cov, scanned: boxes})
+}
+
+// narrowingFlags names the options of a request that narrow which mail matches.
+func narrowingFlags(req queryRequest) string {
+	var set []string
+	for _, f := range []struct {
+		name string
+		on   bool
+	}{
+		{"--from", req.Sender != ""},
+		{"--to", req.Recipient != ""},
+		{"--account", req.Account != ""},
+		{"--since", !req.Since.IsZero()},
+		{"--till", !req.Till.IsZero()},
+	} {
+		if f.on {
+			set = append(set, f.name)
 		}
 	}
-	return emitQueryResult(query, hits, scopeJSON{
-		Profile:     profile.Name,
-		Account:     acctScope.Requested,
-		Folders:     len(boxes),
-		FolderNames: folderNames(boxes, 8),
-	}, notes, asJSON, queryExtras{coverage: cov, readProfile: a.profileSelector(profile)})
+	return strings.Join(set, "/")
+}
+
+// undatedNote says when a date window let through mail it could not place: a
+// message with no readable date is neither inside nor outside it.
+func undatedNote(hits []MailSummary, since, till time.Time) string {
+	if since.IsZero() && till.IsZero() {
+		return ""
+	}
+	n := 0
+	for _, h := range hits {
+		if h.When.IsZero() {
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of these result(s) have no readable date, so --since/--till was not applied to them", n)
 }
 
 // demoteNoise drops nothing but pushes trash/spam copies below real mail, so a
@@ -656,8 +717,47 @@ func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, er
 		limit:   0,
 	})
 	if err != nil {
+		return a.expandThreadDirect(profile, seed)
+	}
+	return threadOf(seed, candidates), nil
+}
+
+// expandThreadDirect is expandThread over the mail files. Like it, it covers the
+// whole profile. With an error, the thread holds what could be read.
+func (a *App) expandThreadDirect(profile Profile, seed MailSummary) ([]MailSummary, error) {
+	subject := normalizeSubject(seed.Subject)
+	if strings.TrimSpace(subject) == "" {
+		return []MailSummary{seed}, nil
+	}
+	boxes, err := a.listMailboxes(profile)
+	if err != nil {
 		return nil, err
 	}
+	dirToAccount, _ := a.accountDirIndex(profile)
+	var candidates []MailSummary
+	var unread []string
+	for _, box := range boxes {
+		account := accountForPath(box.Path, dirToAccount)
+		msgs, _, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0, account, 0)
+		if err != nil {
+			unread = append(unread, box.Name)
+		}
+		// Filtered folder by folder, so only the thread is kept in memory.
+		msgs = slices.DeleteFunc(msgs, func(m MailSummary) bool { return normalizeSubject(m.Subject) != subject })
+		decorateMessages(msgs, profile.Name, account)
+		candidates = append(candidates, msgs...)
+	}
+	thread := threadOf(seed, candidates)
+	if len(unread) > 0 {
+		return thread, fmt.Errorf("could not read %s", strings.Join(unread, ", "))
+	}
+	return thread, nil
+}
+
+// threadOf picks the candidates sharing seed's normalised subject, once each,
+// oldest first.
+func threadOf(seed MailSummary, candidates []MailSummary) []MailSummary {
+	subject := normalizeSubject(seed.Subject)
 	var thread []MailSummary
 	seen := map[string]bool{}
 	for _, c := range candidates {
@@ -672,10 +772,10 @@ func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, er
 		thread = append(thread, c)
 	}
 	if len(thread) == 0 {
-		return []MailSummary{seed}, nil
+		return []MailSummary{seed}
 	}
 	sort.SliceStable(thread, func(i, j int) bool { return thread[i].When.Before(thread[j].When) })
-	return thread, nil
+	return thread
 }
 
 // findByMessageID resolves one message by its exact identifier, preferring the
