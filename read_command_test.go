@@ -1,0 +1,291 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Everything a shell treats specially inside or outside quotes: a variable, a
+// command substitution, backticks and both kinds of quote. A sender chooses the
+// Message-ID, so the printed command must survive all of it.
+const hostileID = "delivery$notice.$HOME$(touch${IFS}pwned)`touch${IFS}pwned2`'\"q"
+
+func TestShellFlag(t *testing.T) {
+	for _, c := range []struct{ goos, in, want string }{
+		{"linux", "<a$b@example.test>", `--message-id '<a$b@example.test>'`},
+		{"darwin", "<it's@example.test>", `--message-id '<it'\''s@example.test>'`},
+		{"windows", "<plain@example.test>", `--message-id "<plain@example.test>"`},
+		{"windows", "<a$b@example.test>", "--message-id-b64 PGEkYkBleGFtcGxlLnRlc3Q-"},
+	} {
+		if got := shellFlag("message-id", c.in, c.goos); got != c.want {
+			t.Errorf("shellFlag(%q, %s) = %s, want %s", c.in, c.goos, got, c.want)
+		}
+	}
+}
+
+// Whatever a sender puts in an ID, the Windows form is either plainly inside
+// double quotes for both shells or has nothing in it for a shell to read.
+func TestWindowsFlagSurvivesBothShells(t *testing.T) {
+	for _, id := range []string{
+		hostileID, "<a'&calc&'$@x>", "<%PATH%@x>", "<!v!@x>", `<a"&calc&"@x>`, "<a`b@x>",
+		"<“;calc;”@x>", "<a\nb@x>", `trailing\`,
+	} {
+		got := shellFlag("message-id", id, "windows")
+		encoded, ok := strings.CutPrefix(got, "--message-id-b64 ")
+		if !ok || strings.Trim(encoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
+			t.Fatalf("%q: %s", id, got)
+		}
+		var back string
+		if err := flagFromB64("message-id", &back, encoded); err != nil || back != id {
+			t.Fatalf("%q came back as %q (%v)", id, back, err)
+		}
+	}
+	both := "given"
+	if flagFromB64("profile", &both, "eA") == nil || flagFromB64("profile", new(string), "*") == nil {
+		t.Fatal("a doubled or broken value was accepted")
+	}
+}
+
+// shellFixture is a query fixture plus a built tb on PATH, so a printed command
+// can be run exactly as a caller would paste it.
+type shellFixture struct {
+	queryFixture
+	tb  string
+	cwd string
+	env []string
+}
+
+func newShellFixture(t *testing.T) shellFixture {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("runs the printed command through a POSIX shell")
+	}
+	fx := newQueryFixture(t)
+	bin := t.TempDir()
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, "tb"), ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return shellFixture{queryFixture: fx, tb: filepath.Join(bin, "tb"), cwd: t.TempDir(), env: append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"HOME="+t.TempDir(),
+		"THUNDERBIRD_HOME="+fx.app.Root,
+	)}
+}
+
+func (fx shellFixture) sh(t *testing.T, command string) string {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir, cmd.Env = fx.cwd, fx.env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", command, err, out)
+	}
+	// Nothing inside the Message-ID may have run.
+	if left, _ := os.ReadDir(fx.cwd); len(left) != 0 {
+		t.Fatalf("the Message-ID was executed by the shell: %s left %v", command, left)
+	}
+	return string(out)
+}
+
+func (fx shellFixture) hit(t *testing.T, query string) messageJSON {
+	t.Helper()
+	res, _ := fx.query(t, queryRequest{Query: query, NoRefresh: true, WithBody: true})
+	if res.Count != 1 {
+		t.Fatalf("q %q: %d hits, want 1: %+v", query, res.Count, res.Messages)
+	}
+	return res.Messages[0]
+}
+
+// A hit held only in another profile must be opened from that profile.
+func TestPrintedReadCommandKeepsTheProfile(t *testing.T) {
+	fx := newShellFixture(t)
+	name := "old mail $archive"
+	inbox := filepath.Join(fx.app.Root, "archive-dir", "ImapMail", "mail.example-1.test", "INBOX")
+	if err := os.MkdirAll(filepath.Dir(inbox), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ini, err := os.OpenFile(filepath.Join(fx.app.Root, "profiles.ini"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(ini, "[Profile1]\nName=%s\nIsRelative=1\nPath=archive-dir\n", name)
+	ini.Close()
+	if err := os.WriteFile(filepath.Join(fx.app.Root, "archive-dir", "prefs.js"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeMbox(t, inbox, rawMessage("archived$notice", "Locker rent receipt", "Kept in the old profile.\r\n\r\n"))
+	fx.profile = name
+	fx.ingest(t)
+
+	m := fx.hit(t, "locker rent")
+	if out := fx.sh(t, m.Read); !strings.Contains(out, "Kept in the old profile") {
+		t.Fatalf("%s:\n%s", m.Read, out)
+	}
+	// The line Windows would print uses only the encoded flags here, so any
+	// shell can check that tb reads them back.
+	encoded := readCommand(m.MessageID, name, "windows")
+	if !strings.Contains(encoded, "--profile-b64 ") || !strings.Contains(encoded, "--message-id-b64 ") {
+		t.Fatalf("windows form: %s", encoded)
+	}
+	if out := fx.sh(t, encoded); !strings.Contains(out, "Kept in the old profile") {
+		t.Fatalf("%s:\n%s", encoded, out)
+	}
+}
+
+// A profile given by directory, not listed in profiles.ini, must resolve again.
+func TestProfileSelectorResolvesAgain(t *testing.T) {
+	fx := newQueryFixture(t)
+	for _, given := range []string{fx.profile, t.TempDir()} {
+		p, err := fx.app.resolveProfile(given)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := fx.app.resolveProfile(fx.app.profileSelector(p))
+		if err != nil || again.Name != p.Name || again.AbsolutePath != p.AbsolutePath {
+			t.Fatalf("%s: %+v then %+v (%v)", given, p, again, err)
+		}
+	}
+}
+
+// The first search of a new or cleared index scans the files directly. It owes
+// the same bodies, and the same reasons for having none.
+func TestBodyOnFirstSearchBeforeIndexing(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, rawMessage("headers$only", "Passbook courier notice", "\r\n"))
+	appendMessage(t, fx.inbox, rawMessage("stored$body", "Cheque book dispatched", "Your parcel left the branch.\r\n\r\n"))
+
+	res, _ := fx.query(t, queryRequest{Query: "passbook courier", NoRefresh: true, WithBody: true})
+	if res.Count != 1 || res.Coverage.Ingest != "none (cache empty; scanned mailbox files directly)" {
+		t.Fatalf("not the direct scan: %+v %+v", res.Coverage, res.Messages)
+	}
+	if m := res.Messages[0]; m.Body != "" || m.BodyMissing != bodyNotStored {
+		t.Fatalf("body %q, body_missing %q", m.Body, m.BodyMissing)
+	}
+	if out := fx.sh(t, res.Messages[0].Read); !strings.Contains(out, "("+bodyNotStored+")") {
+		t.Fatalf("%s:\n%s", res.Messages[0].Read, out)
+	}
+	res, _ = fx.query(t, queryRequest{Query: "cheque dispatched", NoRefresh: true, WithBody: true})
+	if res.Count != 1 || !strings.Contains(res.Messages[0].Body, "parcel left") {
+		t.Fatalf("stored body: %+v", res.Messages)
+	}
+}
+
+// The index holds To and Cc as one list; a read answered from it must not call
+// a copied recipient a direct one.
+func TestIndexedOnlyReadDoesNotCallCcTo(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, strings.Replace(rawMessage("copied$notice", "Statement dispatched", "Sent by post.\r\n\r\n"),
+		"Subject:", "Cc: copied@example.test\r\nSubject:", 1))
+	fx.ingest(t)
+	rewrite(t, fx.inbox, rawMessage("other", "Branch holiday list", "Closed on Sunday.\r\n\r\n"))
+
+	m := fx.hit(t, "statement dispatched")
+	out := fx.sh(t, m.Read)
+	if !strings.Contains(out, "Recipients (To and Cc): alias@example.test, copied@example.test\n") ||
+		strings.Contains(out, "\nTo:") || strings.Contains(out, "\nCc:") {
+		t.Fatalf("%s:\n%s", m.Read, out)
+	}
+}
+
+func rawMessage(id, subject, body string) string {
+	when := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
+	return fmt.Sprintf("From - %s\r\n"+
+		"From: Mail Delivery <postmaster@bank.example.test>\r\n"+
+		"To: alias@example.test\r\n"+
+		"Subject: %s\r\n"+
+		"Message-ID: <%s@bank.example.test>\r\n"+
+		"Date: %s\r\n"+
+		"\r\n"+
+		"%s", when.Format("Mon Jan _2 15:04:05 2006"), subject, id, when.Format(time.RFC1123Z), body)
+}
+
+func TestPrintedReadCommandOpensTheHit(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, rawMessage(hostileID, "Cheque book dispatched", "Your parcel left the branch.\r\n\r\n"))
+	fx.ingest(t)
+
+	m := fx.hit(t, "cheque dispatched")
+	if m.MessageID != "<"+hostileID+"@bank.example.test>" || !strings.Contains(m.Body, "parcel left") || m.BodyMissing != "" {
+		t.Fatalf("hit: %+v", m)
+	}
+	out := fx.sh(t, m.Read)
+	for _, want := range []string{"Subject: Cheque book dispatched", "Message-ID: " + m.MessageID, "parcel left the branch"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
+		}
+	}
+	// The same ID given to direct lookup without any shell.
+	direct := exec.Command(fx.tb, "mail", "show", "--message-id", m.MessageID)
+	direct.Env = fx.env
+	if got, err := direct.CombinedOutput(); err != nil || !strings.Contains(string(got), "parcel left the branch") {
+		t.Fatalf("direct lookup: %v\n%s", err, got)
+	}
+}
+
+// A message stored with headers only: found, opened, and said to have no body.
+func TestHeaderOnlyMessageSaysWhyThereIsNoBody(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, rawMessage("headers$only", "Passbook courier notice", "\r\n"))
+	fx.ingest(t)
+
+	m := fx.hit(t, "passbook courier")
+	if m.Body != "" || m.BodyMissing != bodyNotStored {
+		t.Fatalf("body %q, body_missing %q", m.Body, m.BodyMissing)
+	}
+	out := fx.sh(t, m.Read)
+	if !strings.Contains(out, "Subject: Passbook courier notice") || !strings.Contains(out, "("+bodyNotStored+")") {
+		t.Fatalf("%s:\n%s", m.Read, out)
+	}
+}
+
+// The index can list a message that has since left every mail file. The hit is
+// still returned, so the command it prints must answer from the index and say
+// that the message itself is gone.
+func TestIndexedMessageNoLongerOnDisk(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, rawMessage("gone$notice", "Debit card returned undelivered", "The courier could not find the address.\r\n\r\n"))
+	fx.ingest(t)
+	rewrite(t, fx.inbox, rawMessage("other", "Branch holiday list", "Closed on Sunday.\r\n\r\n"))
+
+	m := fx.hit(t, "debit card undelivered")
+	if m.Body != "" || m.BodyMissing != bodyNotOnDisk {
+		t.Fatalf("body %q, body_missing %q", m.Body, m.BodyMissing)
+	}
+	out := fx.sh(t, m.Read)
+	for _, want := range []string{
+		"Subject: Debit card returned undelivered", "Message-ID: " + m.MessageID, "Folder: " + m.Folder,
+		"(" + bodyNotOnDisk + ")", "not the stored message", "could not find the address",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
+		}
+	}
+	if threaded := fx.sh(t, m.Read+" --thread"); !strings.Contains(threaded, "("+bodyNotOnDisk+")") {
+		t.Fatalf("--thread:\n%s", threaded)
+	}
+
+	// A read restricted to somewhere else must not borrow the index row, and
+	// an ID the index has never seen still finds nothing.
+	for _, command := range []string{
+		m.Read + " --account second@example.test",
+		"tb read --message-id '<never@bank.example.test>'",
+	} {
+		if got := fx.sh(t, command); !strings.Contains(got, "No matches in") || strings.Contains(got, "Debit card") {
+			t.Fatalf("%s:\n%s", command, got)
+		}
+	}
+}
+
+func TestBodyMissingReasonForMessageWithoutText(t *testing.T) {
+	raw := "Subject: scan\r\nContent-Type: application/pdf\r\n\r\nJVBERi0=\r\n"
+	summary, body, err := parseMessageFull(strings.NewReader(raw), "INBOX")
+	if err != nil || body != "" || summary.BodyMissing != bodyNoText {
+		t.Fatalf("body %q, reason %q, err %v", body, summary.BodyMissing, err)
+	}
+}

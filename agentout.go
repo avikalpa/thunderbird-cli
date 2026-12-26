@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -32,6 +35,8 @@ type messageJSON struct {
 	Profile   string `json:"profile,omitempty"`
 	// Body is present only when --body was requested.
 	Body string `json:"body,omitempty"`
+	// BodyMissing says why --body has nothing to include for this message.
+	BodyMissing string `json:"body_missing,omitempty"`
 	// Attachments is present only when --attachments was requested.
 	Attachments []attachmentInfo `json:"attachments,omitempty"`
 	// AlsoIn names the other account:folder pairs holding this same message.
@@ -81,7 +86,7 @@ type scopeJSON struct {
 	CacheAge    string   `json:"cache_age,omitempty"`
 }
 
-func toMessageJSON(m MailSummary) messageJSON {
+func toMessageJSON(m MailSummary, readProfile string) messageJSON {
 	date := m.Date
 	if !m.When.IsZero() {
 		date = m.When.Format(time.RFC3339)
@@ -101,9 +106,10 @@ func toMessageJSON(m MailSummary) messageJSON {
 		out.DateRaw = m.Date
 	}
 	if out.MessageID != "" {
-		out.Read = fmt.Sprintf("tb read --message-id %q", out.MessageID)
+		out.Read = readCommand(out.MessageID, readProfile, runtime.GOOS)
 	}
 	out.Body = m.Body
+	out.BodyMissing = m.BodyMissing
 	out.Attachments = m.Attachments
 	out.AlsoIn = m.AlsoIn
 	if len(m.ImportanceWhy) > 0 {
@@ -114,10 +120,77 @@ func toMessageJSON(m MailSummary) messageJSON {
 	return out
 }
 
-func toMessagesJSON(msgs []MailSummary) []messageJSON {
+// readCommand is the line that opens a search result. It names the profile the
+// search used, so a hit held only in a non-default profile is found again.
+func readCommand(messageID, profile, goos string) string {
+	command := "tb read " + shellFlag("message-id", messageID, goos)
+	if profile != "" {
+		command += " " + shellFlag("profile", profile, goos)
+	}
+	return command
+}
+
+// shellFlag writes --name value so that the shell hands tb the value unchanged.
+// A Message-ID is chosen by whoever sent the mail and may hold $, backticks or
+// quotes, which a shell can expand or run.
+//
+// Windows has two shells and no quoting common to both: cmd.exe does not treat
+// single quotes as quotes, and PowerShell expands $ inside double quotes. A
+// value that double quotes cannot carry in both is printed base64-encoded under
+// --name-b64, which neither shell has anything to interpret in.
+func shellFlag(name, value, goos string) string {
+	if goos != "windows" {
+		return "--" + name + " '" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+	}
+	if windowsQuotable(value) {
+		return "--" + name + ` "` + value + `"`
+	}
+	return "--" + name + "-b64 " + base64.RawURLEncoding.EncodeToString([]byte(value))
+}
+
+// windowsQuotable reports whether cmd.exe and PowerShell both read "s" as s.
+// Non-ASCII is refused because PowerShell takes typographic quotes for quotes,
+// and a trailing backslash would escape the closing quote.
+func windowsQuotable(s string) bool {
+	for _, r := range s {
+		if r < ' ' || r > '~' || strings.ContainsRune("\"$%!`", r) {
+			return false
+		}
+	}
+	return !strings.HasSuffix(s, `\`)
+}
+
+// flagFromB64 fills value from the --name-b64 spelling that shellFlag prints.
+func flagFromB64(name string, value *string, encoded string) error {
+	if encoded == "" {
+		return nil
+	}
+	if *value != "" {
+		return fmt.Errorf("give --%s or --%s-b64, not both", name, name)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return fmt.Errorf("--%s-b64: %w", name, err)
+	}
+	*value = string(raw)
+	return nil
+}
+
+// profileSelector is a --profile value under which a later run of tb resolves to
+// p again: its name where that is enough, else its directory.
+func (a *App) profileSelector(p Profile) string {
+	for _, s := range []string{p.Name, filepath.Base(p.AbsolutePath)} {
+		if got, err := a.resolveProfile(s); err == nil && got.Name == p.Name && got.AbsolutePath == p.AbsolutePath {
+			return s
+		}
+	}
+	return p.AbsolutePath
+}
+
+func toMessagesJSON(msgs []MailSummary, readProfile string) []messageJSON {
 	out := make([]messageJSON, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, toMessageJSON(m))
+		out = append(out, toMessageJSON(m, readProfile))
 	}
 	return out
 }

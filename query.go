@@ -150,7 +150,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		// cannot vouch for an empty answer.
 		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
 		cov.State = coverageUnverified
-		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
+		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req)
 	}
 
 	// Local side: bring the index up to the mailbox files before trusting it.
@@ -262,7 +262,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		found, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			notes = append(notes, fmt.Sprintf("store search failed (%v); scanned mailbox files directly", sErr))
-			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
+			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req)
 		}
 		if len(found) > 0 {
 			hits = found
@@ -320,6 +320,8 @@ type queryExtras struct {
 	coverage      coverageJSON
 	outside       []MailSummary
 	otherAccounts []MailSummary
+	// readProfile is the --profile value the printed read commands carry.
+	readProfile string
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
@@ -383,6 +385,7 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 	if !req.Till.IsZero() {
 		scope.Till = req.Till.Format("2006-01-02 15:04")
 	}
+	extra.readProfile = a.profileSelector(profile)
 	return emitQueryResult(req.Query, hits, scope, notes, req.JSON, extra)
 }
 
@@ -414,14 +417,14 @@ func rankByImportance(hits []MailSummary, accounts map[string]bool) []MailSummar
 }
 
 // queryDirect is the cold-cache path: scan the mailbox files themselves.
-func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON, recipient string) error {
+func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON, req queryRequest) error {
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
 	}
 	boxes = boxesInScope(boxes, acctScope)
 	dirToAccount, _ := a.accountDirIndex(profile)
-	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, true)
+	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, req.Recipient, limit, since, till, true)
 	if err != nil {
 		return err
 	}
@@ -430,12 +433,17 @@ func (a *App) queryDirect(profile Profile, query string, acctScope accountScope,
 	if limit > 0 && len(hits) > limit {
 		hits = hits[:limit]
 	}
+	if req.WithBody || req.Attach {
+		if err := a.hydrateMessages(profile, hits, req.BodyChars, req.WithBody, req.Attach); err != nil {
+			notes = append(notes, fmt.Sprintf("message hydration incomplete: %v", err))
+		}
+	}
 	return emitQueryResult(query, hits, scopeJSON{
 		Profile:     profile.Name,
 		Account:     acctScope.Requested,
 		Folders:     len(boxes),
 		FolderNames: folderNames(boxes, 8),
-	}, notes, asJSON, queryExtras{coverage: cov})
+	}, notes, asJSON, queryExtras{coverage: cov, readProfile: a.profileSelector(profile)})
 }
 
 // demoteNoise drops nothing but pushes trash/spam copies below real mail, so a
@@ -467,16 +475,16 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 			Query:    query,
 			Outcome:  outcome,
 			Count:    len(hits),
-			Messages: toMessagesJSON(hits),
+			Messages: toMessagesJSON(hits, extra.readProfile),
 			Scope:    scope,
 			Coverage: &cov,
 			Notes:    notes,
 		}
 		if len(extra.outside) > 0 {
-			res.OutsideWindow = toMessagesJSON(extra.outside)
+			res.OutsideWindow = toMessagesJSON(extra.outside, extra.readProfile)
 		}
 		if len(extra.otherAccounts) > 0 {
-			res.OtherAccounts = toMessagesJSON(extra.otherAccounts)
+			res.OtherAccounts = toMessagesJSON(extra.otherAccounts, extra.readProfile)
 		}
 		emitErr = emitJSON(res)
 	} else {
@@ -599,6 +607,7 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 			}
 			if wantBody {
 				hits[idx].Body = truncate(strings.TrimSpace(body), maxChars)
+				hits[idx].BodyMissing = summary.BodyMissing
 			}
 			if wantAttachments {
 				if parsed, pErr := mail.ReadMessage(bytes.NewReader(raw)); pErr == nil {
@@ -606,10 +615,20 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 					hits[idx].Attachments = listAttachments(parsed.Header, partBody)
 				}
 			}
+			delete(ids, strings.TrimSpace(summary.MessageID))
 			remaining--
 		}
 		missing += remaining
 		_ = f.Close()
+	}
+	if wantBody {
+		// Whatever is still wanted was not read from its folder: say so on the
+		// message itself rather than leaving the body silently absent.
+		for _, ids := range want {
+			for _, idx := range ids {
+				hits[idx].BodyMissing = bodyNotOnDisk
+			}
+		}
 	}
 	if missing > 0 {
 		return fmt.Errorf("%d message(s) could not be read from disk", missing)
