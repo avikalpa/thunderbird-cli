@@ -51,6 +51,8 @@ type coverageJSON struct {
 	// Unreadable lists the folders in scope holding messages that could not be
 	// parsed, which no search can find.
 	Unreadable []unreadableFolder `json:"folders_with_unreadable_messages,omitempty"`
+	// Missing lists the folders in scope whose downloaded mail has gone.
+	Missing []storeLoss `json:"folders_missing_downloaded_mail,omitempty"`
 	// Ingest says what this call did to the index before searching.
 	Ingest string `json:"ingest"`
 	// ServerSync says whether the local mail store is known to match the

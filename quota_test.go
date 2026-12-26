@@ -23,6 +23,11 @@ type quotaFakeIMAP struct {
 	quota        []string
 	// boxes maps a mailbox name to one FETCH attribute list per message.
 	boxes map[string][]string
+	// ids maps a mailbox name to what each message's header reply holds: a
+	// Message-ID, another header line, or nothing.
+	ids map[string][]string
+	// dropFetches is how many FETCH commands still end in a lost connection.
+	dropFetches int
 
 	mu       sync.Mutex
 	commands []string
@@ -99,6 +104,15 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			fmt.Fprintf(conn, "* %d EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n", len(msgs))
 			fmt.Fprintf(conn, "%s OK [READ-ONLY] done\r\n", tag)
 		case "FETCH":
+			f.mu.Lock()
+			drop := f.dropFetches > 0
+			if drop {
+				f.dropFetches--
+			}
+			f.mu.Unlock()
+			if drop {
+				return
+			}
 			set, items, _ := strings.Cut(rest, " ")
 			first, last, ranged := strings.Cut(set, ":")
 			from, _ := strconv.Atoi(first)
@@ -108,6 +122,18 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			}
 			for i, attrs := range f.boxes[selected] {
 				if i+1 < from || i+1 > to {
+					continue
+				}
+				if strings.Contains(items, "HEADER.FIELDS") {
+					header := "\r\n"
+					if ids := f.ids[selected]; i < len(ids) && ids[i] != "" {
+						line := ids[i]
+						if strings.HasPrefix(line, "<") {
+							line = "Message-ID: " + line
+						}
+						header = line + "\r\n\r\n"
+					}
+					fmt.Fprintf(conn, "* %d FETCH (BODY[HEADER.FIELDS (MESSAGE-ID DATE)] {%d}\r\n%s)\r\n", i+1, len(header), header)
 					continue
 				}
 				// Answer only what was asked for, as a real server does.

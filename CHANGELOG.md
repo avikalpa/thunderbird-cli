@@ -6,6 +6,19 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **A sync that loses downloaded mail now says so.** A mail client can delete or
+  truncate the mailboxes it downloaded and still exit cleanly, and every search
+  after that answers from what is left. `tb` now records each mailbox and its
+  size before a sync and checks afterwards. `tb mail sync` exits 1 and names
+  every folder that is gone or has shrunk sharply, `tb q` reports the coverage
+  as unverified until the mail is back, and the other search and list commands
+  warn. Deleted, moved and compacted folders are recognised and not reported.
+
+  ```bash
+  tb mail store
+  tb mail store --accept ImapMail/imap.example.com/Archive
+  ```
+
 - **`tb mail quota` shows how full each account is before mail starts
   bouncing.** For every IMAP account in the profile it reports the server's
   quota and the size of All Mail, Trash and Spam (every folder where there is

@@ -141,6 +141,9 @@ func (a *App) agentQuery(req queryRequest) error {
 		cov.Reasons = append(cov.Reasons, "the local mail store is not known to be in step with the server ("+cov.ServerSync+")")
 	}
 
+	// Downloaded mail that has gone missing is a hole in any answer.
+	cov.addStoreLosses(a.storeLossesFor(profile, acctScope, !noRefresh))
+
 	count, _ := store.CountMessages(ctx, profile.Name)
 	if count == 0 {
 		// A direct scan reads every folder in scope, so its coverage is complete
