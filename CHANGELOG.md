@@ -6,6 +6,17 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb mail quota` shows how full each account is before mail starts
+  bouncing.** For every IMAP account in the profile it reports the server's
+  quota and the size of All Mail, Trash and Spam (every folder where there is
+  no All Mail), so it is clear whether deleting mail would help at all.
+  `--breakdown` adds senders, years, attachment types and the largest
+  messages. It only reads: nothing is deleted, moved or marked.
+
+  ```bash
+  tb mail quota
+  tb mail quota --account ops@example.com --breakdown --top 20
+  ```
 - **The `read` command in search results opens the message it names.** It used
   double quotes, so a shell expanded `$` in a Message-ID and the lookup found
   nothing; an ID holding `$(...)` or backticks was run as a command. The ID is

@@ -14,7 +14,8 @@ var boolFlags = map[string]bool{
 	"--raw": true, "--no-fancy": true, "--refresh": true, "--full-rescan": true,
 	"--fuzzy": true, "--exact": true, "--sync": true, "--prune": true,
 	"--full": true, "--thread": true, "--open": true, "--send": true,
-	"-h": true, "--help": true,
+	"--breakdown": true,
+	"-h":          true, "--help": true,
 }
 
 // reorderArgs moves flags ahead of positionals so that

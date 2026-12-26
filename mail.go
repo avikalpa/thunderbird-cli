@@ -512,6 +512,30 @@ func mailMain(args []string) {
 			log.Printf("sentcheck: could not check, so this does not show whether the message was sent: %v", err)
 			os.Exit(exitSentUnknown)
 		}
+	case "quota":
+		cmd := flag.NewFlagSet("quota", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		account := cmd.String("account", "", "report one account only")
+		accountShort := cmd.String("ac", "", "alias for --account")
+		asJSON := cmd.Bool("json", false, "emit JSON output")
+		breakdown := cmd.Bool("breakdown", false, "also list senders, years, attachments and the largest messages")
+		top := cmd.Int("top", 10, "rows per breakdown list")
+		cmd.Parse(args[1:])
+		if pos := cmd.Args(); len(pos) > 0 {
+			log.Fatalf("quota: unexpected argument %q (name an account with --account)", pos[0])
+		}
+		acct := *account
+		if acct == "" {
+			acct = *accountShort
+		}
+		err := app.mailQuota(os.Stdout, quotaOptions{Profile: *profileName, Account: acct, JSON: wantJSON(*asJSON), Breakdown: *breakdown, Top: *top})
+		if errors.Is(err, errQuotaPartial) {
+			fmt.Fprintf(os.Stderr, "quota: %v\n", err)
+			os.Exit(exitCodeQuotaPartial)
+		}
+		if err != nil {
+			log.Fatalf("quota: %v", err)
+		}
 	case "authcheck":
 		cmd := flag.NewFlagSet("authcheck", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -647,6 +671,7 @@ func mailUsage() {
 	log.Println("  show/read [--folder <name> --query <text> | --message-id <id>] [--profile p] [--account/--ac email] [--limit N] [--thread]  print full messages or a whole thread")
 	log.Println("  compose/send --to ... [--from a@b] [--subject s] [--body t | --body-file f] [--in-reply-to <id>] [--references <ids>] [--send --open=false] [--verify 30s]  open or headlessly send mail")
 	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP (exit 0 found, 1 not there, 2 could not check)")
+	log.Println("  quota [--account/--ac email] [--breakdown] [--top N] [--json]  show how full each IMAP account is and what takes the space; read-only")
 	log.Println("  authcheck --from a@b --to c@d [--read-as x@y] [--wait 2m] [--mailboxes m1,m2]  send a test and print authentication headers from the receiving account")
 	log.Println("  move [--profile p] --account a@b --source-mailbox Junk --dest-mailbox INBOX [--message-id <id> | --subject s] [--limit N]  move matching remote IMAP mail")
 	log.Println("  reply <query> | --message-id <id>  --body-file f [--from a@b] [--send] [--verify 60s]  reply in the right thread; prints a dry run unless --send")
