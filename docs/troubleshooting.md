@@ -77,8 +77,11 @@ its date. The output prints the command that undoes it.
 
 It changes nothing when:
 
-- a message boundary is in doubt, for example headers that may be a copy quoted inside the
-  message before, or a MIME part that never closes (`state` is `cannot_prove`);
+- a message boundary is in doubt (`state` is `cannot_prove`), for example headers that may be a
+  copy quoted inside the message before, a MIME part that never closes, or a letter whose last
+  line reads like a header (`Subject: update`) directly above the next message. After other text,
+  a message is taken to start only at a line that programs write first, such as `Received:` with
+  its time stamp, `Return-Path:`, `Message-ID:` or `MIME-Version:`;
 - a mail client is running for the profile, holds the profile lock, or has the folder open;
 - the backup or a proof fails, or the folder changes during the run.
 

@@ -26,6 +26,8 @@ import (
 // is a small edit to the only copy of that mail, so it is made like this:
 //
 //   - only the stretch before the first real separator is touched;
+//   - a message is taken to start only where the line above cannot be mistaken
+//     for part of its headers;
 //   - the edit is a list of insertions (a separator before each message, a ">"
 //     before each line that starts "From ") and nothing is removed or rewritten;
 //   - the folder and its index are copied aside first;
@@ -135,6 +137,44 @@ var traceHeaders = map[string]bool{
 // drafts and sent copies start at Message-ID. The block still has to pass as a
 // whole message.
 func opensMessage(name string) bool { return traceHeaders[name] || name == "message-id" }
+
+// startsMessage reports whether a header block that follows other text can be
+// taken to begin at this name. Letters end in lines such as "Subject: update" or
+// "Date: Tuesday" often enough, and one directly above the next message's headers
+// reads as their first line. So the first line has to be one that programs write
+// and people do not.
+func startsMessage(name string) bool {
+	switch name {
+	case "mime-version", "x-account-key", "x-identity-key":
+		return true
+	}
+	return opensMessage(name)
+}
+
+// stamped reports whether the block's first line is one a delivery wrote. Of the
+// names that start a message, "Received" is the one a letter may well end in; a
+// real one closes with a semicolon and the time.
+func (r headerRun) stamped() bool {
+	if r.first != "received" {
+		return true
+	}
+	value := r.values["received"]
+	at := strings.LastIndexByte(value, ';')
+	if at < 0 {
+		return false
+	}
+	_, ok := parseDateFlexible(strings.TrimSpace(value[at+1:]))
+	return ok
+}
+
+// onceHeaders appear at most once in a message. Two that differ in one block mean
+// the block holds lines from more than one place.
+var onceHeaders = map[string]bool{
+	"message-id": true, "date": true, "from": true, "sender": true, "reply-to": true,
+	"to": true, "cc": true, "bcc": true, "subject": true, "in-reply-to": true,
+	"references": true, "mime-version": true, "content-type": true,
+	"content-transfer-encoding": true,
+}
 
 var standardHeaders = map[string]bool{
 	"return-path": true, "received": true, "received-spf": true, "delivered-to": true,
@@ -248,38 +288,46 @@ func splitLines(b []byte) []textLine {
 
 // headerRun is consecutive header and continuation lines.
 type headerRun struct {
-	first  string
-	names  map[string]bool
-	values map[string]string // unfolded, first occurrence
-	end    int               // index of the first line after the run
+	first    string
+	names    map[string]bool
+	values   map[string]string // unfolded, first occurrence
+	conflict string            // a once-only header seen with two values
+	end      int               // index of the first line after the run
 }
 
 func readHeaderRun(lines []textLine, i int) headerRun {
 	run := headerRun{names: map[string]bool{}, values: map[string]string{}}
-	current := ""
+	var name, value string
+	keep := func() {
+		if name == "" {
+			return
+		}
+		if !run.names[name] {
+			run.names[name] = true
+			run.values[name] = value
+		} else if run.conflict == "" && onceHeaders[name] && run.values[name] != value {
+			run.conflict = name
+		}
+		name = ""
+	}
 	for ; i < len(lines); i++ {
 		t := lines[i].text
 		if m := headerLineRe.FindSubmatch(t); m != nil {
-			name := strings.ToLower(string(m[1]))
+			keep()
+			name = strings.ToLower(string(m[1]))
+			value = strings.TrimSpace(string(t[len(m[0]):]))
 			if run.first == "" {
 				run.first = name
-			}
-			current = ""
-			if !run.names[name] {
-				current = name
-				run.names[name] = true
-				run.values[name] = strings.TrimSpace(string(t[len(m[0]):]))
 			}
 			continue
 		}
 		if run.first != "" && len(t) > 0 && (t[0] == ' ' || t[0] == '\t') {
-			if current != "" {
-				run.values[current] += " " + strings.TrimSpace(string(t))
-			}
+			value += " " + strings.TrimSpace(string(t))
 			continue
 		}
 		break
 	}
+	keep()
 	run.end = i
 	return run
 }
@@ -338,11 +386,18 @@ func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 			}
 		case strong:
 			blankBefore := i == 0 || len(bytes.TrimSpace(lines[i-1].text)) == 0
+			// With nothing but blank lines above there is no message to take
+			// a line from.
+			afterText := len(bytes.TrimSpace(stretch[:line.start])) > 0
 			switch {
+			case run.conflict != "":
+				problem(line.start, "the header block has two different %q lines, so it may take in the end of the message before", run.conflict+":")
 			case !recognisedHeader(run.first):
 				problem(line.start, "cannot tell which of these lines starts the message (the block begins with %q)", run.first+":")
 			case !blankBefore && !opensMessage(run.first):
 				problem(line.start, "headers follow text with no blank line, so the message may start later")
+			case afterText && !(startsMessage(run.first) && run.stamped()):
+				problem(line.start, "a line starting %q may be the end of the message before, not the first header of this one", run.first+":")
 			case quoteIntroRe.MatchString(lastText):
 				problem(line.start, "these headers may be a copy quoted inside the message before (it follows %q)", truncate(lastText, 60))
 			case run.end < len(lines) && len(lines[run.end].text) > 0:

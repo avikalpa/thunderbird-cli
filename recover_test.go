@@ -231,6 +231,21 @@ func TestRecoverSplitsADraftThatFollowsText(t *testing.T) {
 	}
 }
 
+// Some stored sent mail has no delivery header at its top and starts at
+// MIME-Version. A header given twice with one value, or one that may repeat, is
+// no sign of a join.
+func TestRecoverSplitsAtOtherProgramWrittenFirstLines(t *testing.T) {
+	sent := "MIME-Version: 1.0\r\nDate: Mon, 02 Nov 2026 10:00:00 +0000\r\n" +
+		"Message-ID: <sent@example.test>\r\nSubject: Sent copy\r\nFrom: alias@example.test\r\n" +
+		"MIME-Version: 1.0\r\nDKIM-Signature: a=1\r\nDKIM-Signature: a=2\r\n" +
+		"Content-Type: text/plain\r\n\r\nsent\r\n"
+	fx := recoverFixture(t, lostMail("one", "First", "hello\r\n"), sent, keptMail())
+	rep, err := fx.recover(t, recoverRequest{Apply: true})
+	if err != nil || subjects(rep) != "First|Sent copy" {
+		t.Fatalf("%v: %+v", err, rep)
+	}
+}
+
 // A truncated file starts in the middle of a message. That part stays where it
 // is; the whole messages after it are recovered.
 func TestRecoverLeavesTheFragmentAndSaysSo(t *testing.T) {
@@ -299,6 +314,28 @@ func TestRecoverRefusesWhenABoundaryIsInDoubt(t *testing.T) {
 		"separator of an unknown shape": {
 			[]string{first, "From somebody\r\n" + lostMail("two", "Next", "x\r\n")},
 			"not shaped like a separator",
+		},
+		// A letter that ends in a line shaped like a header, directly above
+		// the next message.
+		"letter ends in another subject": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nSubject: update"), lostMail("two", "Second", "x\r\n")},
+			`two different "subject:"`,
+		},
+		"letter ends in another date": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nDate: Tuesday"), lostMail("two", "Second", "x\r\n")},
+			`two different "date:"`,
+		},
+		"letter ends in a subject the next message lacks": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nSubject: update"), strings.Replace(lostMail("two", "Second", "x\r\n"), "Subject: Second\r\n", "", 1)},
+			`a line starting "subject:" may be the end`,
+		},
+		"letter ends in a name the next message lacks": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nCc: the whole office"), lostMail("two", "Second", "x\r\n")},
+			`a line starting "cc:" may be the end`,
+		},
+		"letter ends in the word received": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nReceived: two forms; one receipt"), lostMail("two", "Second", "x\r\n")},
+			`a line starting "received:" may be the end`,
 		},
 	}
 	for name, tc := range cases {
