@@ -47,7 +47,9 @@ an All Mail folder gets every folder counted once instead. Where the quota is sh
 services, as Google's is with Drive and Photos, the report says how much is used outside the
 mailboxes; `tb` cannot see what that part consists of. Some servers report no quota at all, and
 the report says so. `--breakdown` adds senders, years received, attachment types and the largest
-messages; on a large account it takes a few minutes.
+messages. It reads the headers and structure of every message, so it is much slower than the
+plain report: about a minute for ten thousand messages on a quick server, and well over twenty
+minutes for fifty thousand on a slow one. It prints an account only once that account is done.
 
 The command only reads. It opens mailboxes with `EXAMINE`, so it deletes, moves and marks
 nothing. It exits 1 if an account could not be reached or signed in to, and 3 if a figure is
