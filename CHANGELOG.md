@@ -29,7 +29,12 @@ This file is the second product surface after the README. It should tell a serio
   them without changing anything; `tb mail offline --apply` has a client started
   with Marionette mark them for offline use and download them.
   `TB_ACCEPT_HEADERS_ONLY` accepts a folder by name.
-
+- **A busy index no longer fails the run.** A search that finds changed folders
+  writes them to the index, and re-reading a large one holds the write lock for
+  longer than the five seconds `tb` used to wait, so the second process stopped
+  with `database is locked`. Writes now wait up to two minutes, say so once on
+  stderr, and still end when the command's own deadline does.
+- **`tb --version` prints the version and commit**, the same as `tb version`.
 - **`tb mail quota` shows how full each account is before mail starts
   bouncing.** For every IMAP account in the profile it reports the server's
   quota and the size of All Mail, Trash and Spam (every folder where there is

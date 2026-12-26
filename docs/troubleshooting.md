@@ -40,6 +40,18 @@ An empty result names the folders it searched. If they are not the folders you e
 `--profile` and `--account`, or see
 [How tb finds your profile](accounts-and-configuration.md#how-tb-finds-your-profile).
 
+## `another process is writing the index`
+
+```
+info: another process is writing the index; waiting up to 2m0s
+```
+
+Every `tb` on a machine shares one index, and a search that finds changed folders writes them
+into it first. Only one process can write at a time, so the second one waits and then carries on.
+It gives up after two minutes with `index still locked by another process`; run the command again
+once the other one has finished. `tb wait-code` stops waiting at its own `--timeout`, give or
+take the few seconds of one attempt.
+
 ## `tb` says messages could not be read
 
 ```

@@ -19,7 +19,7 @@ func main() {
 		return
 	}
 	switch os.Args[1] {
-	case "version":
+	case "version", "--version":
 		printVersion()
 	case "features":
 		printFeatures()
