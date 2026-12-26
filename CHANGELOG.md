@@ -89,6 +89,10 @@ This file is the second product surface after the README. It should tell a serio
   mailbox or search. A server that stops answering no longer hangs the command.
   Scripts that treated every non-zero exit as "not sent" should test for `1`.
   `tb mail sentcheck --from ops@example.test --subject "Invoice 12" --mailbox "Sent Items"`
+- **Sync no longer mistakes other programs for a running mail client.** From a
+  shell with no display, `tb` used to borrow the display variables of any
+  process whose command line mentioned Thunderbird, which could end a scheduled
+  sync in `cannot open display`. Only the mail client program itself counts now.
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.
