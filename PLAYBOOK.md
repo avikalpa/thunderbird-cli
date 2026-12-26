@@ -113,7 +113,7 @@ tb find --profile default --account user@example.com --since 2026-01-01 --raw "k
 
 ```sh
 tb mail show --profile default --folder INBOX --query "subject fragment" --limit 1
-tb mail show --profile default --folder INBOX --query "subject fragment" --limit 1 --thread
+tb mail show --profile default --folder INBOX --query "subject fragment" --thread
 tb mail show --profile default --message-id '<exact-message-id>'
 ```
 

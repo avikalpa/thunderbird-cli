@@ -23,6 +23,9 @@ type quotaFakeIMAP struct {
 	quota        []string
 	// boxes maps a mailbox name to one FETCH attribute list per message.
 	boxes map[string][]string
+	// onBreakdownFetch, when set, runs before the server answers a FETCH that
+	// asks for envelopes; it can stall the breakdown.
+	onBreakdownFetch func()
 
 	mu       sync.Mutex
 	commands []string
@@ -100,6 +103,9 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			fmt.Fprintf(conn, "%s OK [READ-ONLY] done\r\n", tag)
 		case "FETCH":
 			set, items, _ := strings.Cut(rest, " ")
+			if f.onBreakdownFetch != nil && strings.Contains(items, "ENVELOPE") {
+				f.onBreakdownFetch()
+			}
 			first, last, ranged := strings.Cut(set, ":")
 			from, _ := strconv.Atoi(first)
 			to := from

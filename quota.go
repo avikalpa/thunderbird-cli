@@ -56,6 +56,8 @@ type quotaOptions struct {
 	JSON      bool
 	Breakdown bool
 	Top       int
+	// Progress is told how far a breakdown has got; nil is silent.
+	Progress io.Writer
 }
 
 type quotaReport struct {
@@ -155,15 +157,28 @@ func (a *App) mailQuota(out io.Writer, opts quotaOptions) error {
 	var reports []quotaReport
 	var failed, partial bool
 	for i, account := range accounts {
-		report := readQuota(account, opts)
+		// Sizing and above all the breakdown can outlast the caller's patience,
+		// so figures are written as they are known. The JSON document comes
+		// only at the end; ahead of a breakdown they go to Progress instead.
+		var early io.Writer
+		switch {
+		case !opts.JSON:
+			early = out
+			if i > 0 {
+				fmt.Fprintln(out)
+			}
+		case opts.Breakdown:
+			early = opts.Progress
+		}
+		if early == nil {
+			early = io.Discard
+		}
+		report := readQuota(account, opts, early)
 		failed = failed || report.Error != ""
 		partial = partial || len(report.Problems) > 0
 		reports = append(reports, report)
 		if !opts.JSON {
-			if i > 0 {
-				fmt.Fprintln(out)
-			}
-			printQuotaReport(out, report)
+			printQuotaRest(out, report)
 		}
 	}
 	if opts.JSON {
@@ -258,10 +273,18 @@ func containsFold(list []string, want string) bool {
 	return false
 }
 
-func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
+// readQuota writes the account line, the quota and each mailbox size to early
+// as soon as each is known; printQuotaRest writes what remains.
+func readQuota(account sendAccountConfig, opts quotaOptions, early io.Writer) quotaReport {
 	report := quotaReport{
 		Account: account.Identity.Email,
 		Server:  fmt.Sprintf("%s:%d", account.Incoming.Hostname, account.Incoming.Port),
+	}
+	printQuotaAccount(early, report)
+	progress := func(format string, args ...any) {
+		if opts.Breakdown && opts.Progress != nil {
+			fmt.Fprintf(opts.Progress, "%s: %s\n", report.Account, fmt.Sprintf(format, args...))
+		}
 	}
 	c, cleanup, err := openAccountIMAP(account)
 	if err != nil {
@@ -293,6 +316,7 @@ func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
 	} else {
 		report.Quota = use
 	}
+	printQuotaFigure(early, report)
 
 	boxes, err := listIMAPMailboxes(c)
 	if err != nil {
@@ -307,7 +331,7 @@ func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
 		if len(group.names) == 0 {
 			row.Error = group.missing
 		}
-		for _, name := range group.names {
+		for i, name := range group.names {
 			messages, bytes, err := mailboxSize(c, name)
 			if err != nil {
 				row.Error = fmt.Sprintf("cannot read %q: %v", name, err)
@@ -315,6 +339,9 @@ func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
 			}
 			row.Messages += messages
 			row.Bytes += bytes
+			if len(group.names) > 1 {
+				progress("sized %q (%d messages), folder %d of %d", quotaText(name), messages, i+1, len(group.names))
+			}
 		}
 		if row.Error != "" {
 			complete = false
@@ -323,6 +350,7 @@ func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
 			counted = append(counted, group.names...)
 		}
 		report.Mailboxes = append(report.Mailboxes, row)
+		printQuotaRow(early, row)
 	}
 
 	if report.Quota != nil && complete {
@@ -346,13 +374,16 @@ func readQuota(account sendAccountConfig, opts quotaOptions) quotaReport {
 
 	if opts.Breakdown {
 		var metas []quotaMeta
-		for _, name := range counted {
-			got, err := mailboxMeta(c, name)
+		for i, name := range counted {
+			got, err := mailboxMeta(c, name, func(read, total uint32) {
+				progress("breakdown of %q: %d of %d messages", quotaText(name), read, total)
+			})
 			if err != nil {
 				report.Problems = append(report.Problems, fmt.Sprintf("breakdown of %q: %v", name, err))
 				break
 			}
 			metas = append(metas, got...)
+			progress("breakdown of %q done, folder %d of %d", quotaText(name), i+1, len(counted))
 		}
 		report.Breakdown = summarizeQuota(metas, opts.Top)
 	}
@@ -592,7 +623,9 @@ func mailboxSize(c *client.Client, name string) (int, int64, error) {
 	return len(sizes), bytes, nil
 }
 
-func mailboxMeta(c *client.Client, name string) ([]quotaMeta, error) {
+// mailboxMeta reads what the breakdown needs from one mailbox, calling batch
+// after each part of a mailbox too large to read at once.
+func mailboxMeta(c *client.Client, name string, batch func(read, total uint32)) ([]quotaMeta, error) {
 	total, err := examine(c, name)
 	if err != nil {
 		return nil, err
@@ -617,7 +650,11 @@ func mailboxMeta(c *client.Client, name string) ([]quotaMeta, error) {
 		bySeq[m.SeqNum] = meta
 	}
 	err = fetchBatched(total, func(from, to uint32) error {
-		return fetchAroundBadMessages(c, from, to, keep)
+		err := fetchAroundBadMessages(c, from, to, keep)
+		if err == nil && total > quotaFetchBatch {
+			batch(to, total)
+		}
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -767,30 +804,41 @@ func quotaText(s string) string {
 	}, cleanUTF8(s))), " ")
 }
 
-func printQuotaReport(out io.Writer, r quotaReport) {
+func printQuotaAccount(out io.Writer, r quotaReport) {
 	fmt.Fprintf(out, "%s  (%s)\n", r.Account, r.Server)
-	if r.Error != "" {
-		fmt.Fprintf(out, "  ERROR: %s\n", quotaText(r.Error))
-		return
-	}
-	q := r.Quota
-	if q != nil {
+}
+
+func printQuotaFigure(out io.Writer, r quotaReport) {
+	if q := r.Quota; q != nil {
 		fmt.Fprintf(out, "  quota: %s of %s used (%.1f%%), %s free\n",
 			formatQuotaBytes(q.UsedBytes), formatQuotaBytes(q.LimitBytes), q.Percent, formatQuotaBytes(max(q.LimitBytes-q.UsedBytes, 0)))
 	}
 	if r.QuotaNote != "" {
 		fmt.Fprintf(out, "  quota: %s\n", r.QuotaNote)
 	}
-	for _, row := range r.Mailboxes {
-		if row.Error != "" {
-			fmt.Fprintf(out, "  %-12s ERROR: %s\n", row.Role, quotaText(row.Error))
-			continue
-		}
-		names := strings.Join(row.Names, ", ")
-		if len(row.Names) > 3 {
-			names = fmt.Sprintf("%d folders", len(row.Names))
-		}
-		fmt.Fprintf(out, "  %-12s %7d messages  %10s  [%s]\n", row.Role, row.Messages, formatQuotaBytes(row.Bytes), quotaText(names))
+}
+
+func printQuotaRow(out io.Writer, row quotaMailbox) {
+	if row.Error != "" {
+		fmt.Fprintf(out, "  %-12s ERROR: %s\n", row.Role, quotaText(row.Error))
+		return
+	}
+	names := strings.Join(row.Names, ", ")
+	if len(row.Names) > 3 {
+		names = fmt.Sprintf("%d folders", len(row.Names))
+	}
+	fmt.Fprintf(out, "  %-12s %7d messages  %10s  [%s]\n", row.Role, row.Messages, formatQuotaBytes(row.Bytes), quotaText(names))
+}
+
+// printQuotaRest writes what readQuota could only know at the end.
+func printQuotaRest(out io.Writer, r quotaReport) {
+	if r.Error != "" {
+		fmt.Fprintf(out, "  ERROR: %s\n", quotaText(r.Error))
+		return
+	}
+	// A note on a quota already printed comes from comparing it with the sizes.
+	if r.Quota != nil && r.QuotaNote != "" {
+		fmt.Fprintf(out, "  quota: %s\n", r.QuotaNote)
 	}
 	if r.OutsideBytes != nil {
 		note := ""

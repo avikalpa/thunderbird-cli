@@ -216,11 +216,16 @@ search on the original service address missed it, and the sequence that found it
 
 `tb read` (or `tb mail show`) prints full messages. Reading by Message-ID is the most reliable
 way once a listing has given you one. Otherwise you can match a substring of the subject, sender
-or body within a folder, and `--thread` shows the rest of the conversation after the first match.
+or body within a folder, and `--thread` shows the whole conversation of the first match.
+
+A conversation here is every message with the same subject (ignoring `Re:` and `Fwd:`) in the
+folders being read, printed oldest first. Up to 50 are printed; `--limit` changes that and
+`--limit 0` prints all. A cut conversation keeps the message that matched and the newest others,
+and the first line says how many were left out.
 
 ```bash
 tb mail show --profile default --folder INBOX --query "security review" --limit 1
-tb mail show --profile default --folder INBOX --query "security review" --limit 1 --thread
+tb mail show --profile default --folder INBOX --query "security review" --thread
 tb read --message-id '<message-id-from-list>'
 ```
 
@@ -236,7 +241,7 @@ tb mail profiles
 tb mail fetch --profile default --sync
 tb search "invoice" --profile default --limit 20
 tb search "support@company.example" --profile default --since 2026-01-01 --limit 20
-tb mail show --profile default --folder INBOX --query "invoice" --limit 1 --thread
+tb mail show --profile default --folder INBOX --query "invoice" --thread
 ```
 
 To see the folders in a profile:
