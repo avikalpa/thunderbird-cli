@@ -328,6 +328,80 @@ func TestMovedFolderIsNotALossAndNeedsNoServer(t *testing.T) {
 	}
 }
 
+// The scan that recognises a move must also record the new name. Otherwise the
+// file is unguarded until the next scan, and a sync that removes it right after
+// that scan goes unreported. The client renames a folder this way when it
+// rebuilds its folder list.
+func TestMovedMailboxIsGuardedUnderItsNewName(t *testing.T) {
+	rename := func(t *testing.T, fx storeFixture) {
+		t.Helper()
+		if err := os.Rename(fx.path("Archive"), fx.path("Archive-1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, run := range map[string]func(t *testing.T, fx storeFixture) ([]string, error){
+		"noticed before a sync": func(t *testing.T, fx storeFixture) ([]string, error) {
+			rename(t, fx)
+			return fx.sync(t, "rm Archive-1")
+		},
+		"noticed during a sync": func(t *testing.T, fx storeFixture) ([]string, error) {
+			if lost, err := fx.sync(t, "mv Archive Archive-1"); err != nil {
+				t.Fatalf("rename: %v %v", lost, err)
+			}
+			fx.remove(t, "Archive-1")
+			return fx.sync(t, "true")
+		},
+		"noticed by another command": func(t *testing.T, fx storeFixture) ([]string, error) {
+			rename(t, fx)
+			fx.app.checkStore(fx.profile, nil, storeCheck{})
+			fx.remove(t, "Archive-1")
+			return fx.sync(t, "true")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newStoreFixture(t)
+			if lost, err := fx.sync(t, "true"); err != nil {
+				t.Fatalf("first sync: %v %v", lost, err)
+			}
+			lost, err := run(t, fx)
+			if !slices.Equal(lost, []string{"Archive-1"}) || !strings.Contains(err.Error(), "the server holds 40 message(s)") {
+				t.Fatalf("lost = %v, error %v", lost, err)
+			}
+		})
+	}
+}
+
+// A local folder has no server copy, so what the record knows about it has to
+// move with it.
+func TestMovedLocalFolderKeepsItsMessageCount(t *testing.T) {
+	fx := newStoreFixture(t)
+	prefs := filepath.Join(fx.profile.AbsolutePath, "prefs.js")
+	raw, err := os.ReadFile(prefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := strings.ReplaceAll(string(raw), `"imap"`, `"none"`)
+	if local == string(raw) {
+		t.Fatal("the fixture's account type was not changed")
+	}
+	if err := os.WriteFile(prefs, []byte(local), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record, _ := fx.app.checkStore(fx.profile, nil, storeCheck{})
+	was := record[storeAccountDir+"/Archive"]
+	if was.Live == nil || *was.Live != 40 {
+		t.Fatalf("before the move: %+v", was)
+	}
+	if err := os.Rename(fx.path("Archive"), fx.path("Kept")); err != nil {
+		t.Fatal(err)
+	}
+	record, losses := fx.app.checkStore(fx.profile, nil, storeCheck{})
+	now := record[storeAccountDir+"/Kept"]
+	if len(losses) != 0 || now.Live == nil || *now.Live != 40 || now.Size != was.Size || now.Head != was.Head {
+		t.Fatalf("after the move: %+v, losses %v", now, losses)
+	}
+}
+
 func TestUnreachableServerDoesNotExcuseAMissingMailbox(t *testing.T) {
 	fx := newStoreFixture(t)
 	fx.server.password = "changed"

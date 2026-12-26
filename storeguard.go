@@ -270,6 +270,14 @@ func (a *App) compareStore(profile Profile, record storeRecord, boxes []Mailbox,
 		if gone {
 			if to, ok := movedTo(entry, fresh); ok {
 				log.Printf("info: %s was moved to %s", folder, to)
+				// Recorded now, at the size that matched: the file may be
+				// removed before anything looks at the store again.
+				b := fresh[to]
+				mtime := int64(0)
+				if info, err := os.Stat(b.Path); err == nil {
+					mtime = info.ModTime().UnixNano()
+				}
+				record[to] = judge.describe(b.Path, b.Size, mtime, entry)
 				delete(record, folder)
 				delete(fresh, to)
 				continue
