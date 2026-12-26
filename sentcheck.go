@@ -1,23 +1,61 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/mail"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 )
+
+// Exit codes of `tb mail sentcheck`. Only exitSentNotFound says anything about
+// the message being absent.
+const (
+	exitSentNotFound = 1
+	exitSentUnknown  = 2
+)
+
+// sentPollInterval is the pause between two looks at the Sent folder.
+const sentPollInterval = 2 * time.Second
 
 type sentcheckResult struct {
 	Mailbox string
 	Headers []string
 }
 
+// sentNotFoundError is the verdict of a search that ran to the end and matched
+// nothing. Every other error from a sent check means nothing is known.
+type sentNotFoundError struct{ msg string }
+
+func (e *sentNotFoundError) Error() string { return e.msg }
+
+// noMailboxError means the server has no folder of that name, so there was
+// nothing to search.
+type noMailboxError struct {
+	mailbox  string
+	sentLike []string
+}
+
+func (e *noMailboxError) Error() string {
+	msg := fmt.Sprintf("mailbox %q does not exist on the server", e.mailbox)
+	if len(e.sentLike) > 0 {
+		return msg + "; name one of these with --mailbox: " + quotedList(e.sentLike)
+	}
+	return msg
+}
+
 func (a *App) sentcheck(profileName, from, subject, messageID, mailbox string, wait time.Duration, limit int) error {
+	if isSyntheticMessageID(messageID) {
+		return fmt.Errorf("this message has no Message-ID header (tb showed a local stand-in), so the server cannot find it by ID; select it by --subject instead")
+	}
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
@@ -43,6 +81,9 @@ func (a *App) sentcheck(profileName, from, subject, messageID, mailbox string, w
 	return nil
 }
 
+// pollSentMessages looks for the message in the Sent folder until it appears or
+// wait has passed. It returns a sentNotFoundError only when the last look
+// searched the folder to the end.
 func pollSentMessages(account sendAccountConfig, subject, messageID, mailbox string, wait time.Duration, limit int) (sentcheckResult, error) {
 	if wait <= 0 {
 		wait = 15 * time.Second
@@ -61,57 +102,49 @@ func pollSentMessages(account sendAccountConfig, subject, messageID, mailbox str
 		}
 	}
 
-	imapClient, cleanup, err := openAccountIMAP(account)
+	// The wait, and time for a last search and for signing in. A server that
+	// keeps talking without ever finishing is cut off here.
+	ctx, cancel := context.WithTimeout(context.Background(), wait+3*waitIOTimeout)
+	defer cancel()
+
+	imapClient, cleanup, err := openAccountIMAPIdle(ctx, account, waitIOTimeout)
 	if err != nil {
-		return sentcheckResult{}, err
+		var refused *signInError
+		if errors.As(err, &refused) {
+			return sentcheckResult{}, fmt.Errorf("sign-in failed for %s: %w", account.Identity.Email, err)
+		}
+		return sentcheckResult{}, fmt.Errorf("cannot reach the mail server of %s: %w", account.Identity.Email, err)
 	}
 	defer cleanup()
 
-	section := authcheckHeaderSection()
 	deadline := time.Now().Add(wait)
-	for time.Now().Before(deadline) || time.Now().Equal(deadline) {
-		mbox, err := imapClient.Select(mailbox, true)
-		if err == nil {
-			crit := imap.NewSearchCriteria()
-			if subject != "" {
-				crit.Header.Add("Subject", subject)
+	// failure is what first stopped a search since the last one that finished.
+	// A dropped connection makes every later command fail with less to say.
+	var failure error
+	var searched uint32
+	for {
+		headers, total, err := searchSentOnce(imapClient, mailbox, subject, messageID, limit)
+		var missing *noMailboxError
+		switch {
+		case errors.As(err, &missing):
+			return sentcheckResult{}, err
+		case err != nil:
+			if failure == nil {
+				failure = err
 			}
-			if messageID != "" {
-				crit.Header.Add("Message-ID", messageID)
-			}
-			ids, err := imapClient.Search(crit)
-			if err == nil && len(ids) > 0 {
-				sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-				if len(ids) > limit {
-					ids = ids[len(ids)-limit:]
-				}
-				headers := make([]string, 0, len(ids))
-				for _, id := range ids {
-					seq := new(imap.SeqSet)
-					seq.AddNum(id)
-					hdr, err := fetchHeaderSection(imapClient, seq, section)
-					if err != nil {
-						return sentcheckResult{}, err
-					}
-					headers = append(headers, hdr)
-				}
-				return sentcheckResult{Mailbox: mailbox, Headers: headers}, nil
-			}
-
-			headers, err := fetchRecentHeaders(imapClient, mbox.Messages, section, limit)
-			if err != nil {
-				return sentcheckResult{}, err
-			}
-			matched := filterSentHeaders(headers, subject, messageID, limit)
-			if len(matched) > 0 {
-				return sentcheckResult{Mailbox: mailbox, Headers: matched}, nil
-			}
+		case len(headers) > 0:
+			return sentcheckResult{Mailbox: mailbox, Headers: headers}, nil
+		default:
+			failure, searched = nil, total
 		}
-		if time.Now().After(deadline) {
+		left := time.Until(deadline)
+		if left <= 0 || ctx.Err() != nil {
 			break
 		}
-		time.Sleep(2 * time.Second)
-		_ = imapClient.Noop()
+		time.Sleep(min(left, sentPollInterval))
+	}
+	if failure != nil {
+		return sentcheckResult{}, fmt.Errorf("search of %q did not finish: %w", mailbox, failure)
 	}
 
 	matchDesc := fmt.Sprintf("subject %q", subject)
@@ -120,7 +153,107 @@ func pollSentMessages(account sendAccountConfig, subject, messageID, mailbox str
 	} else if messageID != "" {
 		matchDesc = fmt.Sprintf("message-id %q", messageID)
 	}
-	return sentcheckResult{}, fmt.Errorf("no sent message with %s found in %q within %s", matchDesc, mailbox, wait)
+	msg := fmt.Sprintf("no sent message with %s found in %q within %s (account %s, %d messages in the folder)",
+		matchDesc, mailbox, wait, account.Identity.Email, searched)
+	// Best effort: a second Sent folder is where a message looked for in the
+	// wrong one would be.
+	if _, others, err := listSentFolders(imapClient, mailbox); err == nil && len(others) > 0 {
+		msg += "; not searched: " + quotedList(others)
+	}
+	return sentcheckResult{}, &sentNotFoundError{msg: msg}
+}
+
+// searchSentOnce looks once. No headers and no error means the whole folder was
+// searched and holds no match; total is how many messages it has.
+func searchSentOnce(imapClient *client.Client, mailbox, subject, messageID string, limit int) (headers []string, total uint32, err error) {
+	mbox, err := imapClient.Select(mailbox, true)
+	if err != nil {
+		exists, sentLike, listErr := listSentFolders(imapClient, mailbox)
+		if listErr == nil && !exists {
+			return nil, 0, &noMailboxError{mailbox: mailbox, sentLike: sentLike}
+		}
+		return nil, 0, fmt.Errorf("open mailbox: %w", err)
+	}
+
+	section := authcheckHeaderSection()
+	crit := imap.NewSearchCriteria()
+	if subject != "" {
+		crit.Header.Add("Subject", subject)
+	}
+	if messageID != "" {
+		crit.Header.Add("Message-ID", messageID)
+	}
+	ids, searchErr := imapClient.Search(crit)
+	if searchErr == nil && len(ids) > 0 {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		if len(ids) > limit {
+			ids = ids[len(ids)-limit:]
+		}
+		for _, id := range ids {
+			seq := new(imap.SeqSet)
+			seq.AddNum(id)
+			hdr, err := fetchHeaderSection(imapClient, seq, section)
+			if err != nil {
+				return nil, 0, fmt.Errorf("read a matching message: %w", err)
+			}
+			headers = append(headers, hdr)
+		}
+		return headers, mbox.Messages, nil
+	}
+
+	// Some servers do not yet search a message that was just filed, so the
+	// newest headers are read as well.
+	recent, err := fetchRecentHeaders(imapClient, mbox.Messages, section, limit)
+	if err == nil {
+		if matched := filterSentHeaders(recent, subject, messageID, limit); len(matched) > 0 {
+			return matched, mbox.Messages, nil
+		}
+	}
+	// The newest messages alone cannot show that an older one is absent.
+	if searchErr != nil {
+		return nil, 0, fmt.Errorf("server search: %w", searchErr)
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read the newest messages: %w", err)
+	}
+	return nil, mbox.Messages, nil
+}
+
+// listSentFolders reports whether the server lists the mailbox, and which other
+// folders it marks or names as holding sent mail.
+func listSentFolders(imapClient *client.Client, mailbox string) (exists bool, others []string, err error) {
+	boxes := make(chan *imap.MailboxInfo, 32)
+	done := make(chan error, 1)
+	go func() { done <- imapClient.List("", "*", boxes) }()
+	for box := range boxes {
+		switch {
+		case box.Name == mailbox || (strings.EqualFold(mailbox, "INBOX") && strings.EqualFold(box.Name, "INBOX")):
+			exists = true
+		case mailboxHasAttr(box, imap.NoSelectAttr, `\NonExistent`):
+		case mailboxHasAttr(box, imap.SentAttr) || namedSent(box.Name):
+			others = append(others, box.Name)
+		}
+	}
+	if err := <-done; err != nil {
+		return false, nil, err
+	}
+	slices.Sort(others)
+	return exists, others, nil
+}
+
+// namedSent reports whether "sent" is a word of the folder name, which it is not
+// in "Presentations".
+func namedSent(name string) bool {
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool { return !unicode.IsLetter(r) })
+	return slices.Contains(words, "sent")
+}
+
+func quotedList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = fmt.Sprintf("%q", name)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 func fetchRecentHeaders(imapClient *client.Client, total uint32, section *imap.BodySectionName, limit int) ([]string, error) {

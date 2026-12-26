@@ -500,10 +500,17 @@ func mailMain(args []string) {
 		limit := cmd.Int("limit", 1, "maximum matching messages to print")
 		cmd.Parse(args[1:])
 		if *subject == "" && *messageID == "" {
-			log.Fatalf("sentcheck: one of --subject or --message-id is required")
+			log.Printf("sentcheck: one of --subject or --message-id is required")
+			os.Exit(exitSentUnknown)
 		}
 		if err := app.sentcheck(*profileName, *from, *subject, *messageID, *mailbox, *wait, *limit); err != nil {
-			log.Fatalf("sentcheck: %v", err)
+			var notFound *sentNotFoundError
+			if errors.As(err, &notFound) {
+				log.Printf("sentcheck: %v", err)
+				os.Exit(exitSentNotFound)
+			}
+			log.Printf("sentcheck: could not check, so this does not show whether the message was sent: %v", err)
+			os.Exit(exitSentUnknown)
 		}
 	case "authcheck":
 		cmd := flag.NewFlagSet("authcheck", flag.ExitOnError)
@@ -639,7 +646,7 @@ func mailUsage() {
 	log.Println("  show/read [... --save-attachments DIR]  extract attachments to disk")
 	log.Println("  show/read [--folder <name> --query <text> | --message-id <id>] [--profile p] [--account/--ac email] [--limit N] [--thread]  print full messages or a whole thread")
 	log.Println("  compose/send --to ... [--from a@b] [--subject s] [--body t | --body-file f] [--in-reply-to <id>] [--references <ids>] [--send --open=false] [--verify 30s]  open or headlessly send mail")
-	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP")
+	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP (exit 0 found, 1 not there, 2 could not check)")
 	log.Println("  authcheck --from a@b --to c@d [--read-as x@y] [--wait 2m] [--mailboxes m1,m2]  send a test and print authentication headers from the receiving account")
 	log.Println("  move [--profile p] --account a@b --source-mailbox Junk --dest-mailbox INBOX [--message-id <id> | --subject s] [--limit N]  move matching remote IMAP mail")
 	log.Println("  reply <query> | --message-id <id>  --body-file f [--from a@b] [--send] [--verify 60s]  reply in the right thread; prints a dry run unless --send")
