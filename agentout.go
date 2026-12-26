@@ -69,8 +69,12 @@ type resultJSON struct {
 	// keeps one row per Message-ID, so one of these may also sit in the
 	// requested account; their presence makes an empty result unverified.
 	OtherAccounts []messageJSON `json:"other_accounts,omitempty"`
-	Scope         scopeJSON     `json:"scope"`
-	Coverage      *coverageJSON `json:"coverage,omitempty"`
+	// SameSubject holds messages that share the subject of a --thread result but
+	// that no reply header connects to it. They are not part of the
+	// conversation.
+	SameSubject []messageJSON `json:"same_subject,omitempty"`
+	Scope       scopeJSON     `json:"scope"`
+	Coverage    *coverageJSON `json:"coverage,omitempty"`
 	// Notes carry anything that changed the meaning of the result: a widened
 	// search, a swapped profile, a stale cache.
 	Notes []string `json:"notes,omitempty"`
@@ -124,6 +128,16 @@ func toMessageJSON(m MailSummary, readProfile string) messageJSON {
 // search used, so a hit held only in a non-default profile is found again.
 func readCommand(messageID, profile, goos string) string {
 	command := "tb read " + shellFlag("message-id", messageID, goos)
+	if profile != "" {
+		command += " " + shellFlag("profile", profile, goos)
+	}
+	return command
+}
+
+// sentcheckCommand is the line that asks the server again whether a message is in
+// Sent, printed when a send could not be confirmed.
+func sentcheckCommand(from, messageID, profile, goos string) string {
+	command := "tb mail sentcheck " + shellFlag("from", from, goos) + " " + shellFlag("message-id", messageID, goos)
 	if profile != "" {
 		command += " " + shellFlag("profile", profile, goos)
 	}

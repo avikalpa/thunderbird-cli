@@ -142,6 +142,9 @@ tb reply "support ticket" --body-file reply.txt --send   # sends
 Use `--message-id` to reply to one exact message instead of resolving a thread, and `--account`
 to restrict the thread lookup to one account.
 
+A thread here is what reply headers link to the match. A message that only shares its subject is
+never chosen as the one to answer.
+
 You can also set the headers yourself with `tb mail compose`:
 
 ```bash

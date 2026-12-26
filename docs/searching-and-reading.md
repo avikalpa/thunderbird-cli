@@ -81,13 +81,32 @@ An empty result therefore tells you where `tb` looked, so "no matches" is never 
 | `--today` | Shorthand for `--since today` |
 | `--from` | Only messages whose From contains this text |
 | `--important` | Rank by importance instead of relevance |
-| `--thread` | Expand the top hit into its whole conversation, oldest first |
+| `--thread` | Expand the top hit into its whole conversation, oldest first (see below) |
 | `--body` | Include message bodies, so no follow-up read is needed |
 | `--body-chars` | Maximum body characters per message (default 4000) |
 | `--attachments` | List each message's attachments |
 | `--include-noise` | Do not rank Trash and Junk copies lower |
 | `--no-refresh` | Do not launch the mail client to sync. Mail already on disk is still indexed before the search, so a message the client has stored is never missed |
 | `--json`, `--text` | Force JSON or human output |
+
+### What `--thread` counts as a conversation
+
+`tb q --thread` collects the messages that share the top hit's subject and
+then asks their reply headers (`In-Reply-To`, `References`) which of them belong
+together. Only those are returned as the thread. A shared subject proves
+nothing by itself, because automated mail repeats it across unrelated matters.
+
+- The others are listed under `same_subject`, not as results. A reply from a
+  client that writes no reply headers lands there too, so read that list before
+  concluding that nobody answered.
+- When nothing is linked to the top hit, the results stay the ordinary search
+  matches and a note says they are not one conversation.
+- A reply whose subject was changed is not looked for.
+- A thread longer than `--limit` keeps the message that matched and the newest
+  others, and a note says how many were left out. `same_subject` is capped by
+  `--limit` too.
+- An index built before tb stored reply headers lists real replies under
+  `same_subject`. `tb mail fetch --full` reads the headers again.
 
 ### What an empty result means
 
@@ -272,6 +291,13 @@ If the cache for a profile is empty, `tb find` does not make you wait while it i
 profile. It scans the mailbox files directly, returns the hits, and leaves filling the cache as
 a separate step you choose to run. That gets you an answer now. Run `tb mail fetch` or
 `tb mail search --refresh` when you want repeated searches to stay fast.
+
+`tb q` answers the same way when the index is empty or searching it fails, with the same filters
+and ranking. The file scan cannot see encoded headers or bodies, so the result is marked
+`unverified`: an empty answer from it does not show that the mail is not there.
+
+A message without a readable date cannot be placed in a `--since`/`--till` window. When one
+appears among the results, the result says so.
 
 ## See also
 

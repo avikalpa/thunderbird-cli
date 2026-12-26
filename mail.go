@@ -29,6 +29,7 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 	"regexp"
+	"runtime"
 	"text/tabwriter"
 	"unicode"
 	"unicode/utf8"
@@ -498,7 +499,20 @@ func mailMain(args []string) {
 		mailbox := cmd.String("mailbox", "", "sent mailbox override")
 		wait := cmd.Duration("wait", 15*time.Second, "how long to poll IMAP for the sent copy")
 		limit := cmd.Int("limit", 1, "maximum matching messages to print")
+		var encoded [3]*string
+		b64Flags := []struct {
+			name  string
+			value *string
+		}{{"from", from}, {"message-id", messageID}, {"profile", profileName}}
+		for i, f := range b64Flags {
+			encoded[i] = cmd.String(f.name+"-b64", "", "--"+f.name+", base64url-encoded (printed for Windows shells)")
+		}
 		cmd.Parse(args[1:])
+		for i, f := range b64Flags {
+			if err := flagFromB64(f.name, f.value, *encoded[i]); err != nil {
+				log.Fatalf("sentcheck: %v", err)
+			}
+		}
 		if *subject == "" && *messageID == "" {
 			log.Printf("sentcheck: one of --subject or --message-id is required")
 			os.Exit(exitSentUnknown)
@@ -1414,7 +1428,20 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 	for _, w := range warnings {
 		log.Print(w)
 	}
-	return printHits(hits, limit, raw)
+	return printWindowHits(hits, limit, raw, since, till)
+}
+
+// printWindowHits prints search hits and logs any the date window could not be
+// applied to.
+func printWindowHits(hits []MailSummary, limit int, raw bool, since, till time.Time) error {
+	sortHits(hits, "")
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	if note := undatedNote(hits, since, till); note != "" {
+		log.Printf("warn: %s", note)
+	}
+	return printSortedHits(hits, 0, raw)
 }
 
 func (a *App) searchDirect(profile Profile, query, folderLike, accountEmail string, limit int, raw bool, since, till time.Time, fuzzy bool) error {
@@ -1453,7 +1480,7 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 	for _, w := range warnings {
 		log.Print(w)
 	}
-	return printHits(hits, limit, raw)
+	return printWindowHits(hits, limit, raw, since, till)
 }
 
 func (a *App) searchBoxes(profile Profile, folderLike, accountEmail string) ([]Mailbox, map[string]string, error) {
@@ -1955,8 +1982,8 @@ func (a *App) verifySend(profile Profile, req composeRequest, res sendResult, wa
 		return "", &postSendError{
 			Result: res,
 			Err: fmt.Errorf("message sent (Message-ID %s) but not confirmed in the Sent mailbox within %s: %w; "+
-				"do NOT re-send — re-check with: tb mail sentcheck --from %s --message-id %s",
-				res.MessageID, wait, err, req.From, res.MessageID),
+				"do NOT re-send — re-check with: %s",
+				res.MessageID, wait, err, sentcheckCommand(req.From, res.MessageID, a.profileSelector(profile), runtime.GOOS)),
 		}
 	}
 	return check.Mailbox, nil
@@ -2944,6 +2971,10 @@ func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[str
 }
 
 func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAccount map[string]string, query, recipient string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
+	return directSearchMailboxesFiltered(profile, boxes, dirToAccount, query, "", recipient, limit, since, till, fuzzy)
+}
+
+func directSearchMailboxesFiltered(profile string, boxes []Mailbox, dirToAccount map[string]string, query, sender, recipient string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
 	candidates, err := shortlistMailboxes(query, boxes)
 	if err != nil {
 		log.Printf("warn: direct search shortlist failed, scanning all candidate mailboxes: %v", err)
@@ -2953,9 +2984,12 @@ func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAc
 		return nil, nil
 	}
 	match := makeSearchMatcher(query, fuzzy)
+	senderLower := strings.ToLower(strings.TrimSpace(sender))
 	recipLower := strings.ToLower(strings.TrimSpace(recipient))
+	// A cap applied while scanning would count messages the filters then drop.
+	filtering := senderLower != "" || recipLower != ""
 	boxLimit := limit
-	if recipLower != "" {
+	if filtering {
 		boxLimit = 0
 	}
 	var hits []MailSummary
@@ -2966,10 +3000,10 @@ func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAc
 			log.Printf("warn: search %s: %v", box.Name, err)
 			continue
 		}
-		if recipLower != "" {
+		if filtering {
 			var filtered []MailSummary
 			for _, h := range boxHits {
-				if strings.Contains(strings.ToLower(h.Recipients), recipLower) {
+				if strings.Contains(strings.ToLower(h.From), senderLower) && strings.Contains(strings.ToLower(h.Recipients), recipLower) {
 					filtered = append(filtered, h)
 				}
 			}

@@ -17,6 +17,30 @@ This file is the second product surface after the README. It should tell a serio
   tb mail quota
   tb mail quota --account ops@example.com --breakdown --top 20
   ```
+
+- **`tb q --thread` no longer passes off a shared subject as a conversation.**
+  Two unrelated "Delivery status" messages came back as one thread. Reply headers
+  now decide membership; other messages with the subject are listed under
+  `same_subject`. `tb reply <query>` picks its target the same way, so it no
+  longer answers a stranger who used the same subject.
+- **A long thread keeps the message you searched for.** The default `--limit`
+  kept the oldest messages and could drop the matching reply without saying so.
+  It now keeps the match and the newest others, and reports how many it left out.
+- **The first search of a profile keeps your filters.** While the index was
+  empty, or when searching it failed, `tb q` scanned the mail files and ignored
+  `--from`, `--thread` and `--important`, so `tb q invoice --from
+  billing@example.com` could return anyone's mail without saying so. The scan now
+  applies them, collapses copies of one message like the indexed search, and a
+  scan that replaces a failed index search is reported as `unverified`. A result
+  expanded by `--thread` says that `--from` and the date window did not narrow
+  the thread, and mail with no readable date inside `--since`/`--till` is pointed
+  out.
+- **The PostgreSQL store no longer ignores search words or `--from`.** It
+  returned mail regardless of them. It now refuses: `tb q` with search words
+  scans the mail files instead, while `tb reply <query>`, `tb wait-code --from`
+  and a `tb q` time-window listing with `--from` report the failure.
+- **The `sentcheck` retry hint can be pasted.** Its Message-ID, address and
+  profile are quoted like those of the `read` command.
 - **The `read` command in search results opens the message it names.** It used
   double quotes, so a shell expanded `$` in a Message-ID and the lookup found
   nothing; an ID holding `$(...)` or backticks was run as a command. The ID is

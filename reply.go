@@ -178,7 +178,7 @@ func (a *App) resolveReplyTarget(profile Profile, req replyRequest) (MailSummary
 
 	// Answer the newest message of the winning thread, not the best-scoring one:
 	// a reply belongs at the end of the conversation.
-	thread, err := a.expandThread(profile, hits[0])
+	thread, _, err := a.expandThread(profile, hits[0])
 	if err != nil || len(thread) == 0 {
 		return hits[0], nil
 	}
