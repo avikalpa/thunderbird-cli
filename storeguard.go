@@ -18,8 +18,8 @@ package main
 //   - the same bytes now sit under another name: the folder was moved;
 //   - its account is no longer configured: the account was removed;
 //   - the server no longer lists the folder: it was deleted or renamed;
-//   - the server holds no more messages than the file still does: compaction,
-//     or the mail was deleted there too;
+//   - every message the server holds is still in the file: compaction, or the
+//     mail was deleted there too;
 //   - a local folder, which has no server copy, still holds every message that
 //     was not marked deleted (compaction), or it is Trash or Junk.
 //
@@ -61,6 +61,9 @@ const (
 	// storeServerTimeout bounds how long the server may stay silent while a
 	// suspect folder is checked.
 	storeServerTimeout = 30 * time.Second
+	// storeIDBatch is small because a slow server says nothing while it
+	// gathers headers, a third of a second for each message on some.
+	storeIDBatch = 100
 	// storeNotAsked marks a folder noticed by a command that may not use the
 	// network. The next one that may settles it.
 	storeNotAsked = "the server has not been asked yet"
@@ -310,8 +313,8 @@ func (j *storeJudge) describe(path string, size, mtime int64, was storeEntry) st
 	entry.MTime = mtime
 	if was.Live != nil && was.Size == size && was.MTime == mtime {
 		entry.Live = was.Live
-	} else if n, err := countMessages(path, true); err == nil {
-		entry.Live = &n
+	} else if box, err := readMailbox(path); err == nil {
+		entry.Live = &box.live
 	}
 	return entry
 }
@@ -415,7 +418,7 @@ func (j *storeJudge) verdict(folder, path string, entry storeEntry, now int64, g
 	case hasAttr(remote, attrNoSel) || hasAttr(remote, attrAbsent):
 		return true, "the server folder holds no messages"
 	}
-	onDisk, err := messagesOnDisk(account.dir, path, remote, session.folders)
+	copies, err := copiesOnDisk(account.dir, path, remote, session.folders)
 	if err != nil {
 		return false, fmt.Sprintf("the file could not be read (%v)", err)
 	}
@@ -432,22 +435,41 @@ func (j *storeJudge) verdict(folder, path string, entry storeEntry, now int64, g
 		}
 	}
 	// The last few arrivals may not be downloaded yet.
-	if onDisk >= int(held)-int(held)/50 {
-		return true, fmt.Sprintf("disk holds %d message(s), the server %d", onDisk, held)
+	enough := int(held) - int(held)/50
+	most := 0
+	for _, box := range copies {
+		most = max(most, box.live)
 	}
-	return false, fmt.Sprintf("the server holds %d message(s), disk holds %d", held, onDisk)
+	if most < enough {
+		return false, fmt.Sprintf("the server holds %d message(s), disk holds %d", held, most)
+	}
+	// Enough messages is not the same as the right ones. A downloaded folder
+	// keeps mail that was since deleted or moved on the server, usually with no
+	// flag to say so, and can hold a message twice.
+	ids, err := j.serverMessages(account, remote.Name, held)
+	if err != nil {
+		return false, fmt.Sprintf("the server could not be asked (%v)", err)
+	}
+	found := 0
+	for _, box := range copies {
+		found = max(found, box.holds(ids))
+	}
+	if found >= enough {
+		return true, fmt.Sprintf("disk holds %d of the server's %d message(s)", found, held)
+	}
+	return false, fmt.Sprintf("the server holds %d message(s), only %d of them are on disk", held, found)
 }
 
-// messagesOnDisk counts what the client has of one server folder. It can keep
-// that folder in "Sent" or, after rebuilding its list, in "Sent-1", so the
-// fullest of those files is the answer. A suspect file that is gone counts none.
-func messagesOnDisk(accountDir, path string, remote *imap.MailboxInfo, folders []*imap.MailboxInfo) (int, error) {
+// copiesOnDisk reads what the client has of one server folder. It can keep that
+// folder in "Sent" or, after rebuilding its list, in "Sent-1", so each of those
+// files is read and the best one answers. A suspect file that is gone adds none.
+func copiesOnDisk(accountDir, path string, remote *imap.MailboxInfo, folders []*imap.MailboxInfo) ([]mailbox, error) {
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil && !os.IsNotExist(err) {
-		return 0, err
+		return nil, err
 	}
 	base := numberedName.ReplaceAllString(filepath.Base(path), "")
-	most := 0
+	var copies []mailbox
 	for _, e := range entries {
 		if e.IsDir() || numberedName.ReplaceAllString(e.Name(), "") != base {
 			continue
@@ -455,19 +477,63 @@ func messagesOnDisk(accountDir, path string, remote *imap.MailboxInfo, folders [
 		sibling := filepath.Join(filepath.Dir(path), e.Name())
 		rel, err := filepath.Rel(accountDir, sibling)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		// "2026-1" may be a folder of its own.
 		if same, _ := matchServerFolder(rel, folders); same != remote {
 			continue
 		}
-		n, err := countMessages(sibling, false)
+		box, err := readMailbox(sibling)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		most = max(most, n)
+		copies = append(copies, box)
 	}
-	return most, nil
+	return copies, nil
+}
+
+// serverMessages returns the identity of every message in the selected folder,
+// as storeHeaders reads it. A batch that fails is asked for once more on a new
+// connection.
+func (j *storeJudge) serverMessages(account *storeAccount, folder string, total uint32) ([]string, error) {
+	ids := make([]string, 0, total)
+	for from := uint32(1); from <= total; from += storeIDBatch {
+		to := min(from+storeIDBatch-1, total)
+		batch, err := fetchIdentities(j.session(account).client, from, to)
+		if err != nil {
+			j.drop(account)
+			session := j.session(account)
+			if session.err != nil {
+				return nil, session.err
+			}
+			if _, err := examine(session.client, folder); err != nil {
+				return nil, err
+			}
+			if batch, err = fetchIdentities(session.client, from, to); err != nil {
+				return nil, err
+			}
+		}
+		ids = append(ids, batch...)
+	}
+	return ids, nil
+}
+
+func fetchIdentities(c *client.Client, from, to uint32) ([]string, error) {
+	section := &imap.BodySectionName{
+		BodyPartName: imap.BodyPartName{Specifier: imap.HeaderSpecifier, Fields: []string{"Message-ID", "Date"}},
+		Peek:         true,
+	}
+	var ids []string
+	seen := map[uint32]bool{}
+	err := fetchRange(c, from, to, []imap.FetchItem{section.FetchItem()}, func(msg *imap.Message) {
+		// A server may volunteer flag changes in between; those carry no header.
+		if header := msg.GetBody(section); header != nil && !seen[msg.SeqNum] {
+			seen[msg.SeqNum] = true
+			_, id := storeHeaders(header)
+			ids = append(ids, id)
+		}
+	})
+	return ids, err
 }
 
 // localVerdict judges a folder that has no server copy.
@@ -480,7 +546,7 @@ func localVerdict(accountDir, path string, entry storeEntry, now int64, gone boo
 		}
 	}
 	if !gone && entry.Live != nil {
-		if n, err := countMessages(path, true); err == nil && n >= *entry.Live {
+		if box, err := readMailbox(path); err == nil && box.live >= *entry.Live {
 			return true, "it holds every message that was not marked deleted"
 		}
 	}
@@ -672,36 +738,57 @@ func plainName(name string) string {
 	}, name)
 }
 
-// countMessages counts the messages in a mailbox file; with liveOnly, not those
-// marked deleted and waiting for compaction.
-func countMessages(path string, liveOnly bool) (int, error) {
+// mailbox is what one mailbox file holds, leaving out the messages marked
+// deleted and waiting for compaction.
+type mailbox struct {
+	live int
+	ids  map[string]int // messages per identity, as storeHeaders reads it
+}
+
+// holds counts how many of the server's messages are in the file.
+func (m mailbox) holds(server []string) int {
+	used := map[string]int{}
+	found, unknown := 0, 0
+	for _, id := range server {
+		switch {
+		case id == "":
+			unknown++
+		case used[id] < m.ids[id]:
+			used[id]++
+			found++
+		}
+	}
+	// Some servers hold messages they send no headers for. Those cannot be
+	// matched, so a copy that is left over stands for each.
+	return found + min(unknown, m.live-found)
+}
+
+func readMailbox(path string) (mailbox, error) {
+	box := mailbox{ids: map[string]int{}}
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return box, err
 	}
 	defer f.Close()
 	reader, _, err := newMailboxReader(f)
 	if err != nil {
-		return 0, err
+		return box, err
 	}
-	n := 0
 	for {
 		msg, err := reader.NextMessage()
 		if err == io.EOF {
-			return n, nil
+			return box, nil
 		}
 		if err != nil {
-			return n, err
+			return box, err
 		}
-		deleted := false
-		if liveOnly {
-			deleted = markedDeleted(msg)
-		}
+		deleted, id := storeHeaders(msg)
 		if _, err := io.Copy(io.Discard, msg); err != nil {
-			return n, err
+			return box, err
 		}
 		if !deleted {
-			n++
+			box.live++
+			box.ids[id]++
 		}
 	}
 }
@@ -794,18 +881,42 @@ func (a *App) mailStore(out io.Writer, profileName string, accept []string) erro
 	return nil
 }
 
-// markedDeleted reads a message's headers for the client's "expunged" flag.
-func markedDeleted(msg io.Reader) bool {
+// storeHeaders reads what the guard needs from a message's headers: the
+// client's "expunged" flag, and an identity to find the message by. That is the
+// Message-ID, or the Date for mail without one, or "" when there is neither.
+// Either header may be folded.
+func storeHeaders(msg io.Reader) (deleted bool, identity string) {
 	lines := bufio.NewScanner(io.LimitReader(msg, mboxBufferSize))
+	var id, date string
+	var folding *string
 	for lines.Scan() {
 		line := strings.TrimRight(lines.Text(), "\r")
 		if line == "" {
 			break
 		}
-		if value, ok := strings.CutPrefix(line, "X-Mozilla-Status:"); ok {
+		if line[0] == ' ' || line[0] == '\t' {
+			if folding != nil {
+				*folding += " " + strings.TrimSpace(line)
+			}
+			continue
+		}
+		folding = nil
+		name, value, _ := strings.Cut(line, ":")
+		switch {
+		case name == "X-Mozilla-Status":
 			flags, err := strconv.ParseUint(strings.TrimSpace(value), 16, 32)
-			return err == nil && flags&0x8 != 0
+			deleted = err == nil && flags&0x8 != 0
+		case strings.EqualFold(name, "Message-ID") && id == "":
+			id, folding = strings.TrimSpace(value), &id
+		case strings.EqualFold(name, "Date") && date == "":
+			date, folding = strings.TrimSpace(value), &date
 		}
 	}
-	return false
+	if id = strings.TrimSpace(id); id != "" {
+		return deleted, id
+	}
+	if date = strings.TrimSpace(date); date != "" {
+		return deleted, "date:" + date
+	}
+	return deleted, ""
 }

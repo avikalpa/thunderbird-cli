@@ -114,13 +114,20 @@ empty), is looked at before it is reported. It is not a loss when:
 | The folder was moved | The same bytes are under another name |
 | The account was removed | No configured account owns the directory |
 | The folder was deleted or renamed | The server no longer lists it |
-| It was compacted, or mail was deleted | The file holds all the messages the server does, less 2% |
+| It was compacted, or mail was deleted | The file holds every message the server does, matched by its headers, less 2% |
 | A local folder was compacted | Every message not marked deleted is still there |
 | Local Trash or Junk was emptied | Emptying them is routine |
 
 Everything else is reported, including what `tb` cannot check: a server it cannot reach, a folder
 it cannot match to one on the server, and a local folder that simply shrank. A server check signs
-in to that account and only lists and opens folders read-only.
+in to that account, lists and opens folders read-only, and reads nothing but message counts and
+the `Message-ID` and `Date` headers. A slow server can take minutes over a large folder.
+
+A count alone would not do. A downloaded folder can still hold messages that were deleted or moved
+on the server, often with no flag to say so, and can hold one message twice. Those copies could
+make up the number while live mail is gone. So each server message is looked for by its
+`Message-ID`, or its `Date` if it has none. A few servers hold messages they send no headers for;
+a leftover copy on disk stands for each of those.
 
 `tb mail sync` exits 1 and names each folder. A `--sync` on a read command warns and carries on,
 since the new mail did arrive. `tb q` lists the folders under

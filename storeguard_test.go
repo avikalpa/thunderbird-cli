@@ -49,6 +49,15 @@ func held(n int) []string {
 	return out
 }
 
+// inventedIDs are the Message-IDs of inventedMailbox(name, n, ...).
+func inventedIDs(name string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("<%s-%d@library.example>", strings.ReplaceAll(name, " ", "-"), i)
+	}
+	return out
+}
+
 func newStoreFixture(t *testing.T) storeFixture {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -67,6 +76,7 @@ func newStoreFixture(t *testing.T) storeFixture {
 			`(\HasNoChildren \Trash) "/" "Trash"`,
 		},
 		boxes: map[string][]string{"INBOX": held(3), "Archive": held(40), "Work": held(0), "Work/Plans": held(2), "Trash": held(0)},
+		ids:   map[string][]string{"INBOX": inventedIDs("Inbox", 3), "Archive": inventedIDs("Archive", 40), "Work/Plans": inventedIDs("Plans", 2)},
 	}
 	app := quotaProfile(t, map[string]int{"first@example.test": server.start(t)})
 	profile, err := app.resolveProfile("test")
@@ -207,6 +217,86 @@ func TestSyncFailsWhenAMailboxShrinksBelowTheServer(t *testing.T) {
 				t.Fatalf("lost = %v, error %v", lost, err)
 			}
 		})
+	}
+}
+
+// A downloaded folder keeps mail that has left the server folder, and can hold
+// a message twice. Neither may stand in for live mail that a sync cut away,
+// however well the number of messages on disk matches the server's.
+func TestDeadAndRepeatedCopiesDoNotExcuseALoss(t *testing.T) {
+	live := inventedMailbox("Archive", 20, 4096)
+	old := inventedMailbox("Old", 20, 4096)
+	flagged := strings.ReplaceAll(old, "From: Library", "X-Mozilla-Status: 0009\r\nFrom: Library")
+	for name, extra := range map[string]string{
+		"deleted, flagged":     flagged,
+		"deleted, not flagged": old,
+		"repeated":             live,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newStoreFixture(t)
+			// The server holds 40 live messages; the sync leaves 20 of them beside
+			// 20 other entries.
+			fx.write(t, "Archive", inventedMailbox("Archive", 40, 4096)+inventedMailbox("Old", 40, 4096))
+			left := filepath.Join(t.TempDir(), "left")
+			if err := os.WriteFile(left, []byte(live+extra), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lost, err := fx.sync(t, fmt.Sprintf("cp '%s' Archive", left))
+			if !slices.Equal(lost, []string{"Archive"}) || !strings.Contains(err.Error(), "the server holds 40 message(s)") {
+				t.Fatalf("lost = %v, error %v", lost, err)
+			}
+		})
+	}
+}
+
+// Real mail folds long headers, some has no Message-ID, and some servers send
+// no headers at all for a message they hold. None of these may make a whole
+// folder look incomplete.
+func TestFoldedAndAbsentHeadersStillMatch(t *testing.T) {
+	fx := newStoreFixture(t)
+	mail := inventedMailbox("Archive", 4, 4096)
+	mail = strings.Replace(mail, "Message-ID: <Archive-0@", "Message-Id:\r\n <Archive-0@", 1)
+	mail = strings.Replace(mail, "Message-ID: <Archive-1@library.example>\r\n", "", 1)
+	fx.server.boxes["Archive"] = held(4)
+	fx.server.ids["Archive"] = []string{
+		"<Archive-0@library.example>",
+		"Date: Mon, 02 Mar 2026 10:00:00 +0000",
+		"", // no headers from the server
+		"<Archive-3@library.example>",
+	}
+	compacted := filepath.Join(t.TempDir(), "compacted")
+	if err := os.WriteFile(compacted, []byte(mail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lost, err := fx.sync(t, fmt.Sprintf("cp '%s' Archive", compacted)); err != nil {
+		t.Fatalf("lost = %v, error %v", lost, err)
+	}
+}
+
+// A message the server will not describe excuses one copy, not the folder.
+func TestMessagesWithoutHeadersExcuseOnlyThemselves(t *testing.T) {
+	box := mailbox{live: 4, ids: map[string]int{"<a>": 1, "<old>": 3}}
+	if found := box.holds([]string{"<a>", "", "<b>", "<c>"}); found != 2 {
+		t.Fatalf("found = %d, want 2", found)
+	}
+}
+
+func TestDroppedConnectionIsRetried(t *testing.T) {
+	for drops, lostWant := range map[int]int{1: 0, 2: 1} {
+		fx := newStoreFixture(t)
+		fx.server.boxes["Archive"] = held(5)
+		fx.server.dropFetches = drops
+		compacted := filepath.Join(t.TempDir(), "compacted")
+		if err := os.WriteFile(compacted, []byte(inventedMailbox("Archive", 5, 4096)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lost, err := fx.sync(t, fmt.Sprintf("cp '%s' Archive", compacted))
+		if len(lost) != lostWant {
+			t.Fatalf("%d drop(s): lost = %v, error %v", drops, lost, err)
+		}
+		if lostWant == 1 && !strings.Contains(err.Error(), "the server could not be asked") {
+			t.Fatalf("error = %v", err)
+		}
 	}
 }
 
