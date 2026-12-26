@@ -71,6 +71,18 @@ in the result. It is never reported as `verified`.
 One limit: a message with no separator line in the middle of a file is indistinguishable from
 the body of the message before it, so `tb` cannot count it.
 
+## `tb` says the local mail store is incomplete
+
+```
+downloaded mail is missing from 1 folder(s); searches of this profile are incomplete:
+  ImapMail/imap.example.com/Archive is gone (was 12.3MiB): the server holds 410 message(s), disk holds 0
+```
+
+Mailbox files that were on disk are not there any more. Let the client download the folder again
+and run `tb mail sync`. [How tb tells a loss from ordinary
+housekeeping](storage-and-sync.md#when-downloaded-mail-goes-missing) also says how to accept one
+that is expected.
+
 ## `--sync` fails with "cannot sync: no GUI session in this shell"
 
 This is expected over plain SSH when no mail client is running to join. `tb` fails on purpose:

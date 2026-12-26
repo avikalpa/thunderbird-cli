@@ -77,6 +77,9 @@ Each of these guards against a mistake an automated search makes easily:
   guessed keyword. The reply may have come from a different sender under a different subject.
 - When `recent` shows the right message, open it with `tb mail show --message-id '<...>'`.
 - Prefer `tb search --raw` when another tool needs stable, parseable output.
+- Never report "no such mail" while a result lists `coverage.folders_missing_downloaded_mail`, or
+  after `tb mail sync` exits 1 for missing mail:
+  [downloaded mail has gone from this machine](storage-and-sync.md#when-downloaded-mail-goes-missing).
 - Confirm an automated send with evidence in Sent, Inbox or Junk, not SMTP success alone.
 
 [Searching and reading mail](searching-and-reading.md#finding-a-fresh-reply-triage-before-keywords)

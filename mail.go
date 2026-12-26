@@ -617,6 +617,18 @@ func mailMain(args []string) {
 		if err := app.sync(*profileName, syncOptions{Timeout: *timeout, Headless: *headless}); err != nil {
 			log.Fatalf("sync: %v", err)
 		}
+	case "store":
+		cmd := flag.NewFlagSet("store", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		var accept []string
+		cmd.Func("accept", "stop reporting a folder as missing mail (repeatable)", func(v string) error {
+			accept = append(accept, v)
+			return nil
+		})
+		cmd.Parse(args[1:])
+		if err := app.mailStore(os.Stdout, *profileName, accept); err != nil {
+			log.Fatalf("store: %v", err)
+		}
 	case "help", "-h", "--help":
 		mailUsage()
 	case "wait-code":
@@ -681,6 +693,7 @@ func mailUsage() {
 	log.Println("  index [--profile p] [--folder f] [--account/--ac email] [--tail N]   prebuild cache for faster search")
 	log.Println("  fetch [--profile p] [--sync] [--prune] [--full] [--account/--ac email] [--folder f] [--max-messages N] [--tail N]  ingest mail into the configured cache backend")
 	log.Println("  sync [--profile p] [--timeout 90s] [--headless]  run Thunderbird/Betterbird sync without requiring a cache backend")
+	log.Println("  store [--profile p] [--accept <folder>]  check that downloaded mail is still on disk (exit 1 if some is missing)")
 	log.Println("  show/read [... --save-attachments DIR]  extract attachments to disk")
 	log.Println("  show/read [--folder <name> --query <text> | --message-id <id>] [--profile p] [--account/--ac email] [--limit N] [--thread]  print full messages or a whole thread")
 	log.Println("  compose/send --to ... [--from a@b] [--subject s] [--body t | --body-file f] [--in-reply-to <id>] [--references <ids>] [--send --open=false] [--verify 30s]  open or headlessly send mail")
@@ -781,6 +794,7 @@ func (a *App) recent(folder, profileName, accountEmail string, limit int, query 
 			return fmt.Errorf("sync profile %s: %w (re-run without --sync to search the existing cache)", profile.Name, err)
 		}
 	}
+	a.logStoreLosses(profile, accountEmail)
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
@@ -896,6 +910,7 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 		}
 	}
 
+	a.logStoreLosses(profile, accountEmail)
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
@@ -1384,6 +1399,7 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 			boxes = named
 		}
 		warnings = unreadableWarnings(ctx, store, profile, boxes)
+		warnings = append(warnings, a.storeLossWarnings(profile, acctScope)...)
 		dirToAccount, _ := a.accountDirIndex(profile)
 		warnings = append(warnings, staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)...)
 	}
@@ -1454,6 +1470,9 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 		return err
 	}
 	warnings := staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)
+	// An address that names no account was refused by searchBoxes above.
+	scope, _ := resolveAccountScope(profile, accountEmail)
+	warnings = append(warnings, a.storeLossWarnings(profile, scope)...)
 	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, fuzzy)
 	if err != nil {
 		return err
@@ -1667,11 +1686,29 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 	return nil
 }
 
+// syncProfile syncs on behalf of a command that goes on to read the mail. Mail
+// that has gone missing is warned about here and in that command's results; it
+// does not stop the command, which still has the newly fetched mail to show.
 func (a *App) syncProfile(profile Profile) error {
-	return a.syncProfileWithOptions(profile, syncOptions{Timeout: syncTimeout()})
+	lossErr, syncErr := a.guardedSync(profile, syncOptions{Timeout: syncTimeout()})
+	if lossErr != nil {
+		log.Printf("WARNING: %v", lossErr)
+	}
+	return syncErr
 }
 
-func (a *App) syncProfileWithOptions(profile Profile, opts syncOptions) error {
+// guardedSync runs the mail client between two looks at the downloaded mail.
+// The second look happens whether or not the client succeeded.
+func (a *App) guardedSync(profile Profile, opts syncOptions) (lossErr, syncErr error) {
+	before, _ := a.checkStore(profile, nil, storeCheck{})
+	syncErr = a.runClientSync(profile, opts)
+	if _, losses := a.checkStore(profile, before, storeCheck{askServer: true, recheck: true}); len(losses) > 0 {
+		lossErr = &storeLossError{losses}
+	}
+	return lossErr, syncErr
+}
+
+func (a *App) runClientSync(profile Profile, opts syncOptions) error {
 	if opts.Timeout <= 0 {
 		opts.Timeout = syncTimeout()
 	}
@@ -1779,8 +1816,9 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := a.syncProfileWithOptions(profile, opts); err != nil {
-		return err
+	lossErr, syncErr := a.guardedSync(profile, opts)
+	if syncErr != nil {
+		return errors.Join(syncErr, lossErr)
 	}
 	// Remember that the local store was brought in step with the server, so a
 	// later search can say so instead of guessing.
@@ -1788,7 +1826,7 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 		recordSync(context.Background(), store, profile)
 		store.Close()
 	}
-	return nil
+	return lossErr
 }
 
 func (a *App) compose(profileName string, req composeRequest, openComposer, sendNow bool, verifyWait time.Duration) error {
