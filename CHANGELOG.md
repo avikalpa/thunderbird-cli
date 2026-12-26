@@ -9,9 +9,12 @@ This file is the second product surface after the README. It should tell a serio
 - **The `read` command in search results opens the message it names.** It used
   double quotes, so a shell expanded `$` in a Message-ID and the lookup found
   nothing; an ID holding `$(...)` or backticks was run as a command. The ID is
-  now quoted literally: `tb read --message-id '<a$b@example.test>'`.
+  now quoted literally: `tb read --message-id '<a$b@example.test>'`. The line also
+  names the searched profile. On Windows an ID that cmd.exe and PowerShell cannot
+  both quote is printed base64-encoded, as `--message-id-b64`.
 - **A missing body says why.** `tb q --body` adds `body_missing`, and `tb read`
-  prints the reason. When the index lists a message that no mail file holds any
+  prints the reason. The first search of an empty index now honours `--body` and
+  `--attachments` too. When the index lists a message that no mail file holds any
   more, `tb read` shows the indexed headers and search text, labelled as such,
   where it used to answer "No matches".
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and

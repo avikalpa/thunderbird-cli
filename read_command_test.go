@@ -16,16 +16,39 @@ import (
 // Message-ID, so the printed command must survive all of it.
 const hostileID = "delivery$notice.$HOME$(touch${IFS}pwned)`touch${IFS}pwned2`'\"q"
 
-func TestShellArg(t *testing.T) {
+func TestShellFlag(t *testing.T) {
 	for _, c := range []struct{ goos, in, want string }{
-		{"linux", "<a$b@example.test>", `'<a$b@example.test>'`},
-		{"darwin", "<it's@example.test>", `'<it'\''s@example.test>'`},
-		{"windows", "<plain@example.test>", `"<plain@example.test>"`},
-		{"windows", "<a$b'c@example.test>", `'<a$b''c@example.test>'`},
+		{"linux", "<a$b@example.test>", `--message-id '<a$b@example.test>'`},
+		{"darwin", "<it's@example.test>", `--message-id '<it'\''s@example.test>'`},
+		{"windows", "<plain@example.test>", `--message-id "<plain@example.test>"`},
+		{"windows", "<a$b@example.test>", "--message-id-b64 PGEkYkBleGFtcGxlLnRlc3Q-"},
 	} {
-		if got := shellArg(c.in, c.goos); got != c.want {
-			t.Errorf("shellArg(%q, %s) = %s, want %s", c.in, c.goos, got, c.want)
+		if got := shellFlag("message-id", c.in, c.goos); got != c.want {
+			t.Errorf("shellFlag(%q, %s) = %s, want %s", c.in, c.goos, got, c.want)
 		}
+	}
+}
+
+// Whatever a sender puts in an ID, the Windows form is either plainly inside
+// double quotes for both shells or has nothing in it for a shell to read.
+func TestWindowsFlagSurvivesBothShells(t *testing.T) {
+	for _, id := range []string{
+		hostileID, "<a'&calc&'$@x>", "<%PATH%@x>", "<!v!@x>", `<a"&calc&"@x>`, "<a`b@x>",
+		"<“;calc;”@x>", "<a\nb@x>", `trailing\`,
+	} {
+		got := shellFlag("message-id", id, "windows")
+		encoded, ok := strings.CutPrefix(got, "--message-id-b64 ")
+		if !ok || strings.Trim(encoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
+			t.Fatalf("%q: %s", id, got)
+		}
+		var back string
+		if err := flagFromB64("message-id", &back, encoded); err != nil || back != id {
+			t.Fatalf("%q came back as %q (%v)", id, back, err)
+		}
+	}
+	both := "given"
+	if flagFromB64("profile", &both, "eA") == nil || flagFromB64("profile", new(string), "*") == nil {
+		t.Fatal("a doubled or broken value was accepted")
 	}
 }
 
@@ -77,6 +100,97 @@ func (fx shellFixture) hit(t *testing.T, query string) messageJSON {
 		t.Fatalf("q %q: %d hits, want 1: %+v", query, res.Count, res.Messages)
 	}
 	return res.Messages[0]
+}
+
+// A hit held only in another profile must be opened from that profile.
+func TestPrintedReadCommandKeepsTheProfile(t *testing.T) {
+	fx := newShellFixture(t)
+	name := "old mail $archive"
+	inbox := filepath.Join(fx.app.Root, "archive-dir", "ImapMail", "mail.example-1.test", "INBOX")
+	if err := os.MkdirAll(filepath.Dir(inbox), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ini, err := os.OpenFile(filepath.Join(fx.app.Root, "profiles.ini"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(ini, "[Profile1]\nName=%s\nIsRelative=1\nPath=archive-dir\n", name)
+	ini.Close()
+	if err := os.WriteFile(filepath.Join(fx.app.Root, "archive-dir", "prefs.js"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeMbox(t, inbox, rawMessage("archived$notice", "Locker rent receipt", "Kept in the old profile.\r\n\r\n"))
+	fx.profile = name
+	fx.ingest(t)
+
+	m := fx.hit(t, "locker rent")
+	if out := fx.sh(t, m.Read); !strings.Contains(out, "Kept in the old profile") {
+		t.Fatalf("%s:\n%s", m.Read, out)
+	}
+	// The line Windows would print uses only the encoded flags here, so any
+	// shell can check that tb reads them back.
+	encoded := readCommand(m.MessageID, name, "windows")
+	if !strings.Contains(encoded, "--profile-b64 ") || !strings.Contains(encoded, "--message-id-b64 ") {
+		t.Fatalf("windows form: %s", encoded)
+	}
+	if out := fx.sh(t, encoded); !strings.Contains(out, "Kept in the old profile") {
+		t.Fatalf("%s:\n%s", encoded, out)
+	}
+}
+
+// A profile given by directory, not listed in profiles.ini, must resolve again.
+func TestProfileSelectorResolvesAgain(t *testing.T) {
+	fx := newQueryFixture(t)
+	for _, given := range []string{fx.profile, t.TempDir()} {
+		p, err := fx.app.resolveProfile(given)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := fx.app.resolveProfile(fx.app.profileSelector(p))
+		if err != nil || again.Name != p.Name || again.AbsolutePath != p.AbsolutePath {
+			t.Fatalf("%s: %+v then %+v (%v)", given, p, again, err)
+		}
+	}
+}
+
+// The first search of a new or cleared index scans the files directly. It owes
+// the same bodies, and the same reasons for having none.
+func TestBodyOnFirstSearchBeforeIndexing(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, rawMessage("headers$only", "Passbook courier notice", "\r\n"))
+	appendMessage(t, fx.inbox, rawMessage("stored$body", "Cheque book dispatched", "Your parcel left the branch.\r\n\r\n"))
+
+	res, _ := fx.query(t, queryRequest{Query: "passbook courier", NoRefresh: true, WithBody: true})
+	if res.Count != 1 || res.Coverage.Ingest != "none (cache empty; scanned mailbox files directly)" {
+		t.Fatalf("not the direct scan: %+v %+v", res.Coverage, res.Messages)
+	}
+	if m := res.Messages[0]; m.Body != "" || m.BodyMissing != bodyNotStored {
+		t.Fatalf("body %q, body_missing %q", m.Body, m.BodyMissing)
+	}
+	if out := fx.sh(t, res.Messages[0].Read); !strings.Contains(out, "("+bodyNotStored+")") {
+		t.Fatalf("%s:\n%s", res.Messages[0].Read, out)
+	}
+	res, _ = fx.query(t, queryRequest{Query: "cheque dispatched", NoRefresh: true, WithBody: true})
+	if res.Count != 1 || !strings.Contains(res.Messages[0].Body, "parcel left") {
+		t.Fatalf("stored body: %+v", res.Messages)
+	}
+}
+
+// The index holds To and Cc as one list; a read answered from it must not call
+// a copied recipient a direct one.
+func TestIndexedOnlyReadDoesNotCallCcTo(t *testing.T) {
+	fx := newShellFixture(t)
+	appendMessage(t, fx.inbox, strings.Replace(rawMessage("copied$notice", "Statement dispatched", "Sent by post.\r\n\r\n"),
+		"Subject:", "Cc: copied@example.test\r\nSubject:", 1))
+	fx.ingest(t)
+	rewrite(t, fx.inbox, rawMessage("other", "Branch holiday list", "Closed on Sunday.\r\n\r\n"))
+
+	m := fx.hit(t, "statement dispatched")
+	out := fx.sh(t, m.Read)
+	if !strings.Contains(out, "Recipients (To and Cc): alias@example.test, copied@example.test\n") ||
+		strings.Contains(out, "\nTo:") || strings.Contains(out, "\nCc:") {
+		t.Fatalf("%s:\n%s", m.Read, out)
+	}
 }
 
 func rawMessage(id, subject, body string) string {

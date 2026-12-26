@@ -589,12 +589,20 @@ func mailMain(args []string) {
 		folderLike := cmd.String("folder", "", "folder name/substring to search")
 		query := cmd.String("query", "", "substring match against subject/from/body")
 		messageID := cmd.String("message-id", "", "exact Message-ID match; more reliable than substring search when you already have a recent/raw hit")
+		messageIDB64 := cmd.String("message-id-b64", "", "--message-id, base64url-encoded (printed for Windows shells)")
+		profileB64 := cmd.String("profile-b64", "", "--profile, base64url-encoded (printed for Windows shells)")
 		limit := cmd.Int("limit", 1, "max messages to display")
 		account := cmd.String("account", "", "filter by account email")
 		accountShort := cmd.String("ac", "", "alias for --account")
 		thread := cmd.Bool("thread", false, "if set, show entire thread (same subject) after first match")
 		saveAttach := cmd.String("save-attachments", "", "write the message's attachments into this directory")
 		cmd.Parse(args[1:])
+		if err := flagFromB64("message-id", messageID, *messageIDB64); err != nil {
+			log.Fatalf("show: %v", err)
+		}
+		if err := flagFromB64("profile", profileName, *profileB64); err != nil {
+			log.Fatalf("show: %v", err)
+		}
 		if *messageID == "" && (*folderLike == "" || *query == "") {
 			log.Fatalf("show: either --message-id, or both --folder and --query, are required")
 		}
@@ -3606,6 +3614,10 @@ func printFullMessage(m MailSummary, body string) {
 	if m.Cc != "" {
 		fmt.Printf("Cc: %s\n", m.Cc)
 	}
+	// The index keeps To and Cc as one list, so do not call it either.
+	if m.To == "" && m.Cc == "" && m.Recipients != "" {
+		fmt.Printf("Recipients (To and Cc): %s\n", m.Recipients)
+	}
 	if m.ReplyTo != "" {
 		fmt.Printf("Reply-To: %s\n", m.ReplyTo)
 	}
@@ -3638,7 +3650,7 @@ func printIndexedOnly(profile Profile, messageID string, boxes []Mailbox, restri
 	if restricted && !slices.ContainsFunc(boxes, func(b Mailbox) bool { return b.Name == m.Folder }) {
 		return false
 	}
-	m.To, m.BodyMissing = m.Recipients, bodyNotOnDisk
+	m.BodyMissing = bodyNotOnDisk
 	printFullMessage(m, "")
 	if strings.TrimSpace(m.Search) != "" {
 		fmt.Println("\nSearch index text (a lower-cased copy kept for searching, not the stored message):")

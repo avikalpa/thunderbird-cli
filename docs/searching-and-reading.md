@@ -46,13 +46,15 @@ it prints JSON, and every result includes the command to read it:
   "message_id": "<...@helpdesk.example>",
   "subject": "Re: [Ticket 13421571] billing dispute ...",
   "date": "2026-07-23T11:07:51Z",
-  "read": "tb read --message-id '<...@helpdesk.example>'"
+  "read": "tb read --message-id '<...@helpdesk.example>' --profile 'default-release'"
 }
 ```
 
-Run the `read` line as printed. The sender chooses the Message-ID and it can hold `$`, quotes
-or backticks, so `tb` quotes it for the shell (POSIX quoting, or cmd.exe and PowerShell quoting
-on Windows). When you type an ID yourself, put it in single quotes.
+Run the `read` line as printed. It names the profile that was searched, so a hit in another
+profile opens too. The sender chooses the Message-ID and it can hold `$`, quotes or backticks,
+so `tb` quotes it for the shell. On Windows, where cmd.exe and PowerShell share no quoting for
+such values, the line carries them base64-encoded as `--message-id-b64` (and `--profile-b64`).
+When you type an ID yourself, put it in single quotes, or in double quotes in cmd.exe.
 
 With `--body`, a message with no body to include carries a `body_missing` field that says why:
 the mail file holds only its headers, it has no plain-text or HTML part, or the search index
