@@ -104,8 +104,12 @@ has not changed for a week does not settle that: a quiet account looks the same 
 ```bash
 tb mail status                            # every account and folder
 tb mail status --account ops@example.com
-tb mail status --recent 200 --json
+tb mail status --recent 200
 ```
+
+At a terminal it prints a table per account. Piped, it answers in JSON, as the rest of `tb` does;
+`--json` and `--text` force one or the other. The answer names the profile it checked and when
+the index was last updated, and when something is behind, `next` is the command to run.
 
 For every folder it prints the server's message count and newest date, the same two figures from
 the search index, and how many of the folder's newest messages (50 unless `--recent` says
@@ -122,7 +126,7 @@ no mail client is started and the index is not written. It signs in with the log
 profile, so it needs the same Linux build as direct send.
 
 When a folder is behind, `files changed since indexing` means the client may already have the
-mail: `tb mail fetch` indexes it. Otherwise `tb mail fetch --sync` downloads it first. A folder
+mail, and `tb mail fetch` indexes it. Otherwise `tb mail fetch --sync` downloads it first. A folder
 the client does not keep offline stays behind until the client is told to
 ([`tb mail offline`](troubleshooting.md#tb-says-folders-list-messages-without-bodies)).
 

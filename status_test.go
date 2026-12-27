@@ -180,6 +180,9 @@ func TestStatusReportsWhatTheIndexLacks(t *testing.T) {
 	fx.index(t)
 	report := fx.status(t, statusOptions{})
 	inbox := folderOf(t, report.Accounts[0], "INBOX")
+	if report.Profile != "test" || report.IndexUpdated == "" || report.Next != "tb mail fetch --sync --profile test" {
+		t.Fatalf("%+v", report)
+	}
 	if report.State != statusBehind || inbox.State != statusBehind || inbox.Missing != 2 || inbox.Checked != 5 || inbox.FilesChanged {
 		t.Fatalf("%+v", inbox)
 	}
@@ -190,7 +193,11 @@ func TestStatusReportsWhatTheIndexLacks(t *testing.T) {
 	// Downloaded and not yet indexed is still missing from the index, and the
 	// report says the files have moved on.
 	fx.write(t, "INBOX", newMail)
-	inbox = folderOf(t, fx.status(t, statusOptions{}).Accounts[0], "INBOX")
+	report = fx.status(t, statusOptions{Account: "first@example.test"})
+	if report.Next != "tb mail fetch --profile test --account first@example.test" {
+		t.Fatalf("next %q", report.Next)
+	}
+	inbox = folderOf(t, report.Accounts[0], "INBOX")
 	if inbox.Missing != 2 || !inbox.FilesChanged {
 		t.Fatalf("%+v", inbox)
 	}
@@ -475,14 +482,15 @@ func TestStatusExitCodesAndText(t *testing.T) {
 			}
 		}
 	}
-	run(0, []string{"first@example.test", "INBOX", "local mail: current"})
-	run(0, []string{`"state": "current"`}, "--json")
-	run(2, []string{"no mail account matches"}, "--account", "nobody@example.test")
-	run(2, []string{`"state":"not_checked"`}, "--account", "nobody@example.test", "--json")
+	// The child writes to a pipe, so it answers in JSON unless told otherwise.
+	run(0, []string{`"state": "current"`, `"profile": "test"`})
+	run(0, []string{"first@example.test", "INBOX", "local mail: current"}, "--text")
+	run(2, []string{"no mail account matches"}, "--account", "nobody@example.test", "--text")
+	run(2, []string{`"state":"not_checked"`}, "--account", "nobody@example.test")
 	run(2, []string{"--recent must be at least 1"}, "--recent", "0")
 	run(2, []string{"unexpected argument"}, "stray")
 	run(2, nil, "--no-such-flag")
 	run(2, []string{"profile"}, "--profile", "missing")
 	fx.server.holds(map[string][]statusMsg{"INBOX": newMail})
-	run(1, []string{"2 of 5", "local mail: behind", "tb mail fetch --sync"})
+	run(1, []string{"2 of 5", "local mail: behind", "next: tb mail fetch --sync"}, "--text")
 }

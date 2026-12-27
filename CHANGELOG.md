@@ -17,7 +17,7 @@ This file is the second product surface after the README. It should tell a serio
 
   ```bash
   tb mail status
-  tb mail status --account ops@example.com --json
+  tb mail status --account ops@example.com
   ```
 
 - **`tb read --thread` answers in seconds.** It read every mailbox in the

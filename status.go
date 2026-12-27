@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -72,7 +73,12 @@ type statusOptions struct {
 }
 
 type statusReport struct {
-	State string `json:"state"`
+	State   string `json:"state"`
+	Profile string `json:"profile,omitempty"`
+	// IndexUpdated is when the mail files were last read into the index.
+	IndexUpdated string `json:"index_updated,omitempty"`
+	// Next is the command that brings a profile that is behind up to date.
+	Next string `json:"next,omitempty"`
 	// Recent is how many of each folder's newest messages were looked for.
 	Recent   int             `json:"recent_window"`
 	Error    string          `json:"error,omitempty"`
@@ -704,7 +710,7 @@ func (a *App) mailStatus(out io.Writer, opts statusOptions) (string, error) {
 		return statusNotChecked, err
 	}
 
-	report := statusReport{Recent: opts.Recent}
+	report := statusReport{Recent: opts.Recent, Profile: profile.Name, IndexUpdated: index.fingerprints["last_scan."+profile.Name]}
 	var states []string
 	for _, target := range targets {
 		account := checkStatus(profile, target, index, boxes, opts.Recent)
@@ -717,6 +723,7 @@ func (a *App) mailStatus(out io.Writer, opts statusOptions) (string, error) {
 		}
 	}
 	report.State = overallStatus(states)
+	report.Next = statusNext(report, opts)
 	if opts.JSON {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -727,6 +734,29 @@ func (a *App) mailStatus(out io.Writer, opts statusOptions) (string, error) {
 		printStatusSummary(out, report)
 	}
 	return report.State, nil
+}
+
+// statusNext is a fetch when the client already holds what is missing, and a
+// fetch with a sync when it may not.
+func statusNext(r statusReport, opts statusOptions) string {
+	if r.State != statusBehind {
+		return ""
+	}
+	command := "tb mail fetch"
+	for _, account := range r.Accounts {
+		for _, f := range account.Folders {
+			if f.State == statusBehind && !f.FilesChanged {
+				command = "tb mail fetch --sync"
+			}
+		}
+	}
+	if opts.Profile != "" {
+		command += " --profile " + shellWord(opts.Profile)
+	}
+	if opts.Account != "" && len(r.Accounts) == 1 {
+		command += " --account " + shellWord(r.Accounts[0].Account)
+	}
+	return command
 }
 
 func printStatusAccount(out io.Writer, r statusAccount) {
@@ -771,9 +801,10 @@ func printStatusAccount(out io.Writer, r statusAccount) {
 }
 
 func printStatusSummary(out io.Writer, r statusReport) {
-	fmt.Fprintf(out, "\nlocal mail: %s (the %d newest messages of each folder were looked for in the index)\n", statusWord(r.State), r.Recent)
-	if r.State == statusBehind {
-		fmt.Fprintln(out, "`tb mail fetch` indexes what is already downloaded; `tb mail fetch --sync` downloads first.")
+	fmt.Fprintf(out, "\nlocal mail: %s (the %d newest messages of each folder were looked for in the index of profile %s, updated %s)\n",
+		statusWord(r.State), r.Recent, quotaText(r.Profile), cmp.Or(r.IndexUpdated, "at an unknown time"))
+	if r.Next != "" {
+		fmt.Fprintf(out, "next: %s\n", r.Next)
 	}
 }
 
