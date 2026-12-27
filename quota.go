@@ -549,16 +549,21 @@ func examine(c *client.Client, name string) (uint32, error) {
 func fetchRange(c *client.Client, from, to uint32, items []imap.FetchItem, each func(*imap.Message)) error {
 	set := new(imap.SeqSet)
 	set.AddRange(from, to)
+	if err := fetchSet(c, set, items, each); err != nil {
+		return fmt.Errorf("fetch messages %d-%d: %w", from, to, err)
+	}
+	return nil
+}
+
+// fetchSet runs one FETCH over a set of sequence numbers.
+func fetchSet(c *client.Client, set *imap.SeqSet, items []imap.FetchItem, each func(*imap.Message)) error {
 	ch := make(chan *imap.Message, 100)
 	done := make(chan error, 1)
 	go func() { done <- c.Fetch(set, items, ch) }()
 	for msg := range ch {
 		each(msg)
 	}
-	if err := <-done; err != nil {
-		return fmt.Errorf("fetch messages %d-%d: %w", from, to, err)
-	}
-	return nil
+	return <-done
 }
 
 // fetchBatched runs FETCH over the whole mailbox in bounded ranges.

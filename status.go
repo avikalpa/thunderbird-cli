@@ -59,6 +59,9 @@ const (
 	// statusGiveUp is how many folders in a row may fail, each after a new
 	// connection, before the rest of the account is left unchecked.
 	statusGiveUp = 3
+	// statusDateReads is how many older messages may be read for their Date
+	// before the search for a folder's newest one is narrowed to its last days.
+	statusDateReads = 500
 )
 
 // statusServerTimeout bounds how long the server may stay silent. A variable
@@ -110,14 +113,17 @@ type statusFolder struct {
 	Unmatched int `json:"recent_unmatched,omitempty"`
 	// FilesChanged: the mail files have changed since they were indexed, so
 	// what is missing may already be downloaded.
-	FilesChanged bool   `json:"files_changed_since_indexed,omitempty"`
-	Error        string `json:"error,omitempty"`
+	FilesChanged bool `json:"files_changed_since_indexed,omitempty"`
+	// NewestUnknown is why the server's newest date could not be found. What
+	// is missing was still compared.
+	NewestUnknown string `json:"server_newest_unknown,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 type statusCount struct {
 	Messages int `json:"messages"`
-	// Newest is the latest Date header. On the server side only the messages
-	// looked at are considered.
+	// Newest is the latest Date header of the whole folder, not only of the
+	// messages looked for.
 	Newest string `json:"newest,omitempty"`
 }
 
@@ -414,6 +420,15 @@ type statusMessage struct {
 	arrived time.Time
 }
 
+// firstRecent is the sequence number at which a folder's last recent arrivals
+// begin.
+func firstRecent(total uint32, recent int) uint32 {
+	if uint64(total) > uint64(recent) {
+		return total - uint32(recent) + 1
+	}
+	return 1
+}
+
 // newestOnServer opens a folder read-only and reads the identity of its last
 // recent messages, leaving out those already marked deleted.
 func newestOnServer(c *client.Client, folder string, recent int) (uint32, []statusMessage, error) {
@@ -421,21 +436,25 @@ func newestOnServer(c *client.Client, folder string, recent int) (uint32, []stat
 	if err != nil || total == 0 {
 		return total, nil, err
 	}
+	set := new(imap.SeqSet)
+	set.AddRange(firstRecent(total, recent), total)
+	out, err := readStatusMessages(c, set, int(total-firstRecent(total, recent)+1))
+	return total, out, err
+}
+
+// readStatusMessages reads the identity of the messages in set, which names
+// want of them, a batch at a time.
+func readStatusMessages(c *client.Client, set *imap.SeqSet, want int) ([]statusMessage, error) {
 	section := &imap.BodySectionName{
 		BodyPartName: imap.BodyPartName{Specifier: imap.HeaderSpecifier, Fields: []string{"Message-ID", "Date"}},
 		Peek:         true,
 	}
 	items := []imap.FetchItem{imap.FetchFlags, imap.FetchInternalDate, section.FetchItem()}
-	first := uint32(1)
-	if uint64(total) > uint64(recent) {
-		first = total - uint32(recent) + 1
-	}
 	var out []statusMessage
 	seen := map[uint32]bool{}
 	var readErr error
-	for from := first; from <= total; from += statusBatch {
-		to := min(from+statusBatch-1, total)
-		err := fetchRange(c, from, to, items, func(msg *imap.Message) {
+	for _, batch := range batchSeqSet(set, statusBatch) {
+		err := fetchSet(c, batch, items, func(msg *imap.Message) {
 			// A server may volunteer flag changes in between; those carry no
 			// header.
 			header := msg.GetBody(section)
@@ -454,16 +473,93 @@ func newestOnServer(c *client.Client, folder string, recent int) (uint32, []stat
 			out = append(out, parseStatusMessage(raw, msg.InternalDate))
 		})
 		if err != nil {
-			return total, nil, err
+			return nil, fmt.Errorf("fetch messages %s: %w", batch, err)
 		}
 	}
 	if readErr != nil {
-		return total, nil, readErr
+		return nil, readErr
 	}
-	if want := int(total - first + 1); len(seen) < want {
-		return total, nil, fmt.Errorf("the server returned headers for %d of %d messages", len(seen), want)
+	if len(seen) < want {
+		return nil, fmt.Errorf("the server returned headers for %d of %d messages", len(seen), want)
 	}
-	return total, out, nil
+	return out, nil
+}
+
+// batchSeqSet splits a set of fixed sequence numbers into sets of at most size
+// messages.
+func batchSeqSet(set *imap.SeqSet, size uint32) []*imap.SeqSet {
+	var out []*imap.SeqSet
+	var batch *imap.SeqSet
+	room := uint32(0)
+	for _, seq := range set.Set {
+		for from := seq.Start; from <= seq.Stop; {
+			if room == 0 {
+				batch, room = new(imap.SeqSet), size
+				out = append(out, batch)
+			}
+			to := min(from+room-1, seq.Stop)
+			batch.AddRange(from, to)
+			room -= to - from + 1
+			from = to + 1
+		}
+	}
+	return out
+}
+
+// newestInFolder is the latest Date in the whole of the open folder. The last
+// arrivals do not settle it: a message copied or imported into a folder arrives
+// last with its old Date, and a newer one then sits further back. So the server
+// is asked which messages before them are dated late enough to be newer.
+//
+// SENTSINCE compares the day as the Date header writes it, without its time
+// zone, so the latest instant can be written up to two days before the latest
+// day: both searches below allow that much. Sequence numbers hold still here,
+// since a server may not report a removal while it answers SEARCH or FETCH.
+func newestInFolder(c *client.Client, total uint32, recent int, arrivals []statusMessage) (int64, error) {
+	newest := newestDate(arrivals)
+	first := firstRecent(total, recent)
+	if first == 1 {
+		return newest, nil
+	}
+	const daySeconds = 24 * 60 * 60
+	var err error
+	since := func(day int) []uint32 {
+		if err != nil {
+			return nil
+		}
+		older := new(imap.SeqSet)
+		older.AddRange(1, first-1)
+		var found []uint32
+		found, err = c.Search(&imap.SearchCriteria{
+			SeqNum:       older,
+			SentSince:    time.Unix(int64(max(day, 0))*daySeconds, 0).UTC(),
+			WithoutFlags: []string{imap.DeletedFlag},
+		})
+		return found
+	}
+	day := int(newest / daySeconds)
+	found := since(day - 2)
+	if len(found) > statusDateReads {
+		// Far more is dated later than the last arrivals, as after an old
+		// batch was copied in. Halve down to the latest day that has any.
+		last := int(time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC).Unix() / daySeconds)
+		start := max(day-2, 0)
+		latest := start + sort.Search(last-start, func(i int) bool { return len(since(start+1+i)) == 0 })
+		found = since(latest - 2)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("search by date: %w", err)
+	}
+	if len(found) == 0 {
+		return newest, nil
+	}
+	set := new(imap.SeqSet)
+	set.AddNum(found...)
+	older, err := readStatusMessages(c, set, len(found))
+	if err != nil {
+		return 0, err
+	}
+	return max(newest, newestDate(older)), nil
 }
 
 func parseStatusMessage(raw []byte, arrived time.Time) statusMessage {
@@ -660,17 +756,27 @@ func checkStatus(profile Profile, target statusTarget, index *statusIndex, boxes
 		}
 		var total uint32
 		var messages []statusMessage
+		var newest int64
+		compared := false
 		err := session.do(func(c *client.Client) error {
-			var err error
-			total, messages, err = newestOnServer(c, box.Name, recent)
+			t, m, err := newestOnServer(c, box.Name, recent)
+			if err != nil {
+				return err
+			}
+			total, messages, compared = t, m, true
+			newest, err = newestInFolder(c, total, recent, messages)
 			return err
 		})
-		if err != nil {
+		if !compared {
 			failures++
 			folder.Error = err.Error()
 		} else {
 			failures = 0
-			folder.Server = &statusCount{Messages: int(total), Newest: statusTime(newestDate(messages))}
+			folder.Server = &statusCount{Messages: int(total), Newest: statusTime(newest)}
+			if err != nil {
+				folder.Server.Newest = ""
+				folder.NewestUnknown = err.Error()
+			}
 			folder.Checked = len(messages)
 			folder.Missing, folder.Unmatched = index.compare(messages, standIns)
 			switch {
@@ -794,6 +900,9 @@ func printStatusAccount(out io.Writer, r statusAccount) {
 		}
 		if f.FilesChanged {
 			name += " (mail files changed since indexing)"
+		}
+		if f.NewestUnknown != "" {
+			name += " (newest server date unknown: " + quotaText(f.NewestUnknown) + ")"
 		}
 		fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\t%s\n", statusWord(f.State), count, day(f.Server), f.Local.Messages, day(f.Local), missing, name)
 	}

@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/emersion/go-imap"
 )
 
 // quotaFakeIMAP is a scripted IMAP server. It records every command it is sent.
@@ -30,6 +34,9 @@ type quotaFakeIMAP struct {
 	flags map[string][]string
 	// headerItems records what each FETCH of headers asked for.
 	headerItems []string
+	// searches records each SEARCH; noSearch refuses them all.
+	searches []string
+	noSearch bool
 	// dropFetches is how many FETCH commands still end in a lost connection.
 	dropFetches int
 	// onBreakdownFetch, when set, runs before the server answers a FETCH that
@@ -124,11 +131,10 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			if f.onBreakdownFetch != nil && strings.Contains(items, "ENVELOPE") {
 				f.onBreakdownFetch()
 			}
-			first, last, ranged := strings.Cut(seqs, ":")
-			from, _ := strconv.Atoi(first)
-			to := from
-			if ranged {
-				to, _ = strconv.Atoi(last)
+			set, err := imap.ParseSeqSet(seqs)
+			if err != nil {
+				fmt.Fprintf(conn, "%s BAD %v\r\n", tag, err)
+				continue
 			}
 			if strings.Contains(items, "HEADER.FIELDS") {
 				f.mu.Lock()
@@ -136,7 +142,7 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 				f.mu.Unlock()
 			}
 			for i, attrs := range f.boxes[selected] {
-				if i+1 < from || i+1 > to {
+				if !set.Contains(uint32(i + 1)) {
 					continue
 				}
 				if strings.Contains(items, "HEADER.FIELDS") {
@@ -171,6 +177,17 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 				fmt.Fprintf(conn, "* %d FETCH (%s)\r\n", i+1, attrs)
 			}
 			ok()
+		case "SEARCH":
+			f.mu.Lock()
+			f.searches = append(f.searches, rest)
+			refuse := f.noSearch
+			f.mu.Unlock()
+			if refuse {
+				fmt.Fprintf(conn, "%s NO search is not available\r\n", tag)
+				continue
+			}
+			fmt.Fprintf(conn, "* SEARCH%s\r\n", f.search(selected, rest))
+			ok()
 		case "NOOP":
 			ok()
 		case "LOGOUT":
@@ -181,6 +198,53 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			fmt.Fprintf(conn, "%s BAD unexpected %s\r\n", tag, verb)
 		}
 	}
+}
+
+// search answers a SEARCH by sequence set, SENTSINCE and UNDELETED over the
+// header replies of a mailbox. Like a real server it compares the day as the
+// Date header writes it, and matches no message without one.
+func (f *quotaFakeIMAP) search(box, criteria string) string {
+	var set *imap.SeqSet
+	var since time.Time
+	undeleted := false
+	fields := strings.Fields(strings.ReplaceAll(criteria, `"`, ""))
+	for i := 0; i < len(fields); i++ {
+		switch strings.ToUpper(fields[i]) {
+		case "CHARSET":
+			i++
+		case "SENTSINCE":
+			i++
+			since, _ = time.Parse("2-Jan-2006", fields[i])
+		case "UNDELETED":
+			undeleted = true
+		default:
+			set, _ = imap.ParseSeqSet(fields[i])
+		}
+	}
+	var out strings.Builder
+	for i := range f.boxes[box] {
+		if set != nil && !set.Contains(uint32(i+1)) {
+			continue
+		}
+		if flags := f.flags[box]; undeleted && i < len(flags) && strings.Contains(flags[i], `\Deleted`) {
+			continue
+		}
+		var header string
+		if ids := f.ids[box]; i < len(ids) {
+			header = ids[i]
+		}
+		_, value, found := strings.Cut(header, "Date: ")
+		date, err := mail.ParseDate(value)
+		if !found || err != nil {
+			continue
+		}
+		year, month, day := date.Date()
+		if time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Before(since) {
+			continue
+		}
+		fmt.Fprintf(&out, " %d", i+1)
+	}
+	return out.String()
 }
 
 // fakeMessage renders the FETCH attributes of one message. An attachment size

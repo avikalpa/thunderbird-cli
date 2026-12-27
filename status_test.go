@@ -244,6 +244,61 @@ func TestStatusIgnoresMessagesMarkedDeleted(t *testing.T) {
 	}
 }
 
+// Mail copied or imported into a folder arrives last with its old Date, so the
+// folder's newest message can be further back than any of those looked for.
+func TestStatusNewestDateCoversTheWholeFolder(t *testing.T) {
+	msgs := []statusMsg{{"new", 20}, {"old1", 1}, {"old2", 2}, {"old3", 3}}
+	folders := map[string][]statusMsg{"INBOX": msgs}
+	fx := newStatusFixture(t, folders, folders)
+	fx.index(t)
+	inbox := folderOf(t, fx.status(t, statusOptions{Recent: 2}).Accounts[0], "INBOX")
+	if inbox.State != statusCurrent || inbox.Checked != 2 || inbox.Server.Newest != "2026-03-20T10:00:00Z" {
+		t.Fatalf("%+v server %+v", inbox, inbox.Server)
+	}
+
+	// One marked deleted is not the folder's newest.
+	fx.server.flags = map[string][]string{"INBOX": {`\Deleted`}}
+	inbox = folderOf(t, fx.status(t, statusOptions{Recent: 2}).Accounts[0], "INBOX")
+	if inbox.Server.Newest != "2026-03-03T10:00:00Z" {
+		t.Fatalf("server %+v", inbox.Server)
+	}
+}
+
+// When an old batch is copied into a long folder, too much is dated after it to
+// read, so the search narrows to the latest days first.
+func TestStatusNarrowsBeforeReadingDates(t *testing.T) {
+	msgs := []statusMsg{{"latest", 28}}
+	for i := range statusDateReads + 100 {
+		msgs = append(msgs, statusMsg{fmt.Sprintf("m%d", i), 10 + i%5})
+	}
+	msgs = append(msgs, statusMsg{"copied", 1})
+	folders := map[string][]statusMsg{"INBOX": msgs}
+	fx := newStatusFixture(t, folders, folders)
+	fx.index(t)
+	inbox := folderOf(t, fx.status(t, statusOptions{Recent: 1}).Accounts[0], "INBOX")
+	if inbox.State != statusCurrent || inbox.Server.Newest != "2026-03-28T10:00:00Z" {
+		t.Fatalf("%+v server %+v", inbox, inbox.Server)
+	}
+	fx.server.mu.Lock()
+	defer fx.server.mu.Unlock()
+	if len(fx.server.headerItems) != 2 || !strings.HasPrefix(fx.server.headerItems[1], "1 ") {
+		t.Fatalf("fetched %v", fx.server.headerItems)
+	}
+}
+
+// A server that will not search leaves the newest date unsaid, not guessed, and
+// the comparison stands.
+func TestStatusNewestDateUnknownWhenSearchFails(t *testing.T) {
+	fx := newStatusFixture(t, map[string][]statusMsg{"INBOX": newMail}, map[string][]statusMsg{"INBOX": oldMail})
+	fx.server.noSearch = true
+	fx.index(t)
+	report := fx.status(t, statusOptions{Recent: 2})
+	inbox := folderOf(t, report.Accounts[0], "INBOX")
+	if report.State != statusBehind || inbox.Missing != 2 || inbox.Server.Messages != 5 || inbox.Server.Newest != "" || inbox.NewestUnknown == "" {
+		t.Fatalf("%+v server %+v", inbox, inbox.Server)
+	}
+}
+
 // The index keeps one copy of each Message-ID, so a label folder holding copies
 // of indexed mail has none filed under it and is still not behind.
 func TestStatusFindsACopyFiledElsewhere(t *testing.T) {
@@ -411,6 +466,8 @@ func TestStatusChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.status(t, statusOptions{})
+	// A window smaller than the folder also searches it.
+	fx.status(t, statusOptions{Recent: 2})
 
 	if after := treeSum(t, fx.profile.AbsolutePath); after != profileBefore {
 		t.Fatalf("the profile changed:\n%s\n%s", profileBefore, after)
@@ -421,7 +478,7 @@ func TestStatusChangesNothing(t *testing.T) {
 	fx.server.mu.Lock()
 	defer fx.server.mu.Unlock()
 	for _, verb := range fx.server.commands {
-		if !slices.Contains([]string{"CAPABILITY", "LOGIN", "LIST", "EXAMINE", "FETCH", "NOOP", "LOGOUT"}, verb) {
+		if !slices.Contains([]string{"CAPABILITY", "LOGIN", "LIST", "EXAMINE", "FETCH", "SEARCH", "NOOP", "LOGOUT"}, verb) {
 			t.Fatalf("sent %s: %v", verb, fx.server.commands)
 		}
 	}

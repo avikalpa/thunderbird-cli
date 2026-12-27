@@ -135,7 +135,10 @@ How to read the figures:
 - The index keeps one copy of each Message-ID. A folder of copies, such as a Gmail label, can
   show fewer messages than the server holds. Missing messages are therefore looked for in the
   whole profile, not only in the folder.
-- Only the newest arrivals are looked at. A gap deeper in a folder is not reported here.
+- Only the newest arrivals are looked for. A gap deeper in a folder is not reported here.
+- The newest dates are those of the whole folder, since copied or imported mail arrives last with
+  an old date. If the server will not search by date, its newest date is left out and the reason
+  is given.
 - A message without a Message-ID is matched by its Date. When that finds nothing, the folder is
   reported as not checked, not as current and not as behind.
 - POP3 accounts, a refused sign-in and a server that cannot be reached are listed as not
