@@ -3466,11 +3466,13 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		}
 		return limit > 0 && count >= limit
 	}
-	scanTargets := func(targets []Mailbox, onMatch func(foundIn string)) error {
+	scanTargets := func(targets []Mailbox, onMatch func(foundIn string, opened int)) error {
+		opened := 0
 		for _, target := range targets {
 			if enough() {
 				break
 			}
+			opened++
 			targetAccount := accountEmail
 			if targetAccount == "" {
 				targetAccount = accountForPath(target.Path, dirToAccount)
@@ -3485,7 +3487,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 					return true
 				}
 				if onMatch != nil {
-					onMatch(target.Name)
+					onMatch(target.Name, opened)
 					onMatch = nil
 				}
 				if thread {
@@ -3524,19 +3526,22 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 			if !plan.inScope {
 				missingDesc = fmt.Sprintf("indexed folder %q is no longer present", plan.msg.Folder)
 			}
-			if err := scanTargets(plan.changed, func(foundIn string) {
+			if err := scanTargets(plan.changed, func(foundIn string, opened int) {
 				if plan.inScope {
 					movedNote = fmt.Sprintf("Note: message no longer in indexed folder %q; found in %q after checking %d changed folder(s) (%d unchanged folder(s) skipped).",
-						plan.msg.Folder, foundIn, len(plan.changed), plan.skipped)
+						plan.msg.Folder, foundIn, opened, plan.skipped)
 				} else {
 					movedNote = fmt.Sprintf("Note: indexed folder %q is no longer present; found in %q after checking %d changed folder(s) (%d unchanged folder(s) skipped).",
-						plan.msg.Folder, foundIn, len(plan.changed), plan.skipped)
+						plan.msg.Folder, foundIn, opened, plan.skipped)
 				}
 			}); err != nil {
 				return err
 			}
 			scanNote = fmt.Sprintf("%s; checked %d changed folder(s), skipped %d unchanged folder(s)",
 				missingDesc, len(plan.changed), plan.skipped)
+			if plan.skipped > 0 {
+				scanNote += "; another copy in a skipped folder was not checked"
+			}
 		}
 	case useIndex:
 		ordered := make([]Mailbox, 0, len(plan.first)+len(plan.rest))

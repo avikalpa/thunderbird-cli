@@ -63,7 +63,8 @@ checks only the other folders whose size or modification time changed since inde
 unchanged ones. If a changed folder now holds the message, `tb read` prints it with a note
 naming both folders and how many folders were skipped. Otherwise it prints the headers and the
 index's lower-cased search text under `message no longer in mailbox; indexed text follows` along
-with the folder counts. That text helps you see what the message said, but it is not the stored
+with the folder counts (noting when unchanged skipped folders were not checked, because another
+copy in a skipped folder would not be seen). That text helps you see what the message said, but it is not the stored
 message. A rebuild that prunes (`tb mail fetch --prune`, or `tb search --full-rescan`) removes
 such index entries, so save anything you need from them first.
 
