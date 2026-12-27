@@ -3,7 +3,7 @@
 ## Prerequisites (checked live by `tb doctor` — trust it over this list)
 
 - **An existing, populated Thunderbird/Betterbird profile.** `tb` reads mail; it never creates accounts. Creating or editing a mailbox is a mail-server operation.
-- **Linux (x86-64/arm64) for full capability.** macOS/Windows builds read, search and cache, but **direct send, credential storage, `authcheck` and `sentcheck` are Linux+cgo+NSS only** (`libnss3`, `libnspr4`); `tb update` is unsupported on Windows. If send "is missing", check the platform before debugging the account.
+- **Linux (x86-64/arm64) for full capability.** macOS/Windows builds read, search and cache, but **direct send, credential storage, `status`, `authcheck` and `sentcheck` are Linux+cgo+NSS only** (`libnss3`, `libnspr4`); `tb update` is unsupported on Windows. If send "is missing", check the platform before debugging the account.
 - **A Thunderbird-family client is needed for `--sync` only** — native `betterbird` or `thunderbird` on `PATH`, or the Flatpak; Betterbird recommended. Reading/searching a synced profile needs no client.
 - **`--sync` on a headless host** additionally needs a GUI session, a running client to join, or `Xvfb`.
 
@@ -22,6 +22,7 @@
 - Preferred search output for machine consumption: `tb q ...` (JSON) or `tb search --raw ...`.
 - Preferred exact-read follow-up after recent-mail triage: `tb read --message-id '<...>'`.
 - A negative result is only evidence when the tool says what it searched. `tb` names the folders it read on an empty result and lists candidates for an unknown `--folder`; quote those in any "no such mail" conclusion.
+- "Is local mail current?" is `tb mail status` (read-only; exit 0 current, 1 behind, 2 could not check). Do not infer it from file times: a quiet account looks stale. Exit 2 is unknown, never current.
 - `--sync` fails rather than degrading to the stale cache. Check `tb doctor`'s `Sync display path` before a time-sensitive hunt; over plain ssh `tb` joins a running Betterbird/Thunderbird session automatically.
 - Never conclude a send failed from a local Sent-folder read; the local mbox cache lags. Use `--verify` at send time or `tb mail sentcheck` afterwards. Re-sending off a stale read has already produced a duplicate to a live support ticket. `sentcheck` exit `1` means the folder was searched and the message is not in it; exit `2` means nothing is known, so never report it as unsent.
 - Replies to a ticket or thread need `--in-reply-to` (and `--references` when you have the chain). Without them the receiving desk usually opens a new ticket.

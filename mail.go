@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -530,6 +531,37 @@ func mailMain(args []string) {
 			log.Printf("sentcheck: could not check, so this does not show whether the message was sent: %v", err)
 			os.Exit(exitSentUnknown)
 		}
+	case "status":
+		cmd := flag.NewFlagSet("status", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		account := cmd.String("account", "", "check one account only")
+		accountShort := cmd.String("ac", "", "alias for --account")
+		recent := cmd.Int("recent", statusRecentDefault, "how many of each folder's newest messages to look for locally")
+		asJSON := cmd.Bool("json", false, "emit JSON output")
+		cmd.Parse(args[1:])
+		// Exit 1 means behind, so no failure here may end in log.Fatalf.
+		if pos := cmd.Args(); len(pos) > 0 {
+			log.Printf("status: unexpected argument %q (name an account with --account)", pos[0])
+			os.Exit(exitStatusNotChecked)
+		}
+		acct := *account
+		if acct == "" {
+			acct = *accountShort
+		}
+		jsonOut := wantJSON(*asJSON)
+		state, err := app.mailStatus(os.Stdout, statusOptions{Profile: *profileName, Account: acct, Recent: *recent, JSON: jsonOut})
+		if err != nil {
+			log.Printf("status: could not check: %v", err)
+			if jsonOut {
+				_ = json.NewEncoder(os.Stdout).Encode(statusReport{State: state, Recent: *recent, Error: err.Error(), Accounts: []statusAccount{}})
+			}
+		}
+		switch state {
+		case statusBehind:
+			os.Exit(exitStatusBehind)
+		case statusNotChecked:
+			os.Exit(exitStatusNotChecked)
+		}
 	case "quota":
 		cmd := flag.NewFlagSet("quota", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -731,6 +763,7 @@ func mailUsage() {
 	log.Println("  show/read [--folder <name> --query <text> | --message-id <id>] [--profile p] [--account/--ac email] [--limit N] [--thread]  print full messages or a whole thread")
 	log.Println("  compose/send --to ... [--from a@b] [--subject s] [--body t | --body-file f] [--in-reply-to <id>] [--references <ids>] [--send --open=false] [--verify 30s]  open or headlessly send mail")
 	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP (exit 0 found, 1 not there, 2 could not check)")
+	log.Println("  status [--profile p] [--account/--ac email] [--recent 50] [--json]  is local mail current: server and index counts per folder; read-only (exit 0 current, 1 behind, 2 could not check)")
 	log.Println("  quota [--account/--ac email] [--breakdown] [--top N] [--json]  show how full each IMAP account is and what takes the space; read-only")
 	log.Println("  authcheck --from a@b --to c@d [--read-as x@y] [--wait 2m] [--mailboxes m1,m2]  send a test and print authentication headers from the receiving account")
 	log.Println("  move [--profile p] --account a@b --source-mailbox Junk --dest-mailbox INBOX [--message-id <id> | --subject s] [--limit N]  move matching remote IMAP mail")

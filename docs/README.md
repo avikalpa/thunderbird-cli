@@ -23,7 +23,8 @@ the short introduction; start here once you want the detail.
 ## How it works
 
 - [How tb stores and refreshes mail](storage-and-sync.md): the cache backends, `fetch` and
-  `--sync`, why `tb` fails rather than answer from stale data, and a systemd timer.
+  `--sync`, asking the server whether local mail is current, why `tb` fails rather than answer
+  from stale data, and a systemd timer.
 
 ## Working on it
 

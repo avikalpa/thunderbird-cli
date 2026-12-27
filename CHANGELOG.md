@@ -6,6 +6,20 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb mail status` says whether local mail is current.** A mailbox file that
+  had not changed for days could mean a quiet account or a broken one, and
+  telling them apart took a script. The new verb asks the server: per account
+  and folder it shows the server's count and newest date, the search index's,
+  and how many of the newest messages the index does not have. It changes
+  nothing on the server or in the profile. Exit status 0 is current, 1 behind,
+  2 could not check, and an account that cannot be checked is never counted as
+  current.
+
+  ```bash
+  tb mail status
+  tb mail status --account ops@example.com --json
+  ```
+
 - **`tb read --thread` answers in seconds.** It read every mailbox in the
   profile; now the search index names the folders that hold the conversation and
   only those, and any that changed since indexing, are opened. On a profile of

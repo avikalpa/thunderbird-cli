@@ -73,6 +73,9 @@ Each of these guards against a mistake an automated search makes easily:
 
 - Start with `tb doctor`, so the agent knows what this machine can do.
 - Run `tb mail fetch --sync` before a time-sensitive hunt, so it searches fresh mail.
+- To learn whether local mail is current without syncing, run `tb mail status` and read its exit
+  status: 0 current, 1 behind, 2 could not check.
+  [What it compares](storage-and-sync.md#is-local-mail-current).
 - A junk folder that is not checked for new mail appears in
   `coverage.junk_folders_not_checked`; treat an empty answer as unknown until
   `tb mail offline` has been run.

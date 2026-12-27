@@ -95,6 +95,49 @@ TB_SYNC_TIMEOUT=30s tb mail fetch --profile default --sync
 tb mail sync --profile default --timeout 30s
 ```
 
+## Is local mail current?
+
+A search that finds nothing is only worth something if the local copy has the mail. A file that
+has not changed for a week does not settle that: a quiet account looks the same as a broken one.
+`tb mail status` asks the server.
+
+```bash
+tb mail status                            # every account and folder
+tb mail status --account ops@example.com
+tb mail status --recent 200 --json
+```
+
+For every folder it prints the server's message count and newest date, the same two figures from
+the search index, and how many of the folder's newest messages (50 unless `--recent` says
+otherwise) the index does not have. The exit status is the short answer:
+
+| Exit | Meaning |
+|---|---|
+| 0 | current: everything was compared and none of the messages looked at is missing |
+| 1 | behind: at least one is missing |
+| 2 | could not check: nothing missing was found, but something could not be compared |
+
+It changes nothing. Folders are opened read-only, headers are read without marking mail as read,
+no mail client is started and the index is not written. It signs in with the logins stored in the
+profile, so it needs the same Linux build as direct send.
+
+When a folder is behind, `files changed since indexing` means the client may already have the
+mail: `tb mail fetch` indexes it. Otherwise `tb mail fetch --sync` downloads it first. A folder
+the client does not keep offline stays behind until the client is told to
+([`tb mail offline`](troubleshooting.md#tb-says-folders-list-messages-without-bodies)).
+
+How to read the figures:
+
+- The index keeps one copy of each Message-ID. A folder of copies, such as a Gmail label, can
+  show fewer messages than the server holds. Missing messages are therefore looked for in the
+  whole profile, not only in the folder.
+- Only the newest arrivals are looked at. A gap deeper in a folder is not reported here.
+- A message without a Message-ID is matched by its Date. When that finds nothing, the folder is
+  reported as not checked, not as current and not as behind.
+- POP3 accounts, a refused sign-in and a server that cannot be reached are listed as not
+  checked, with the reason.
+- A profile with many folders can take a few minutes. `--account` narrows it.
+
 ## When downloaded mail goes missing
 
 The mail client owns the mailbox files, and it can remove them, for example while it rebuilds an

@@ -26,6 +26,10 @@ type quotaFakeIMAP struct {
 	// ids maps a mailbox name to what each message's header reply holds: a
 	// Message-ID, another header line, or nothing.
 	ids map[string][]string
+	// flags maps a mailbox name to the FLAGS of each message in a header reply.
+	flags map[string][]string
+	// headerItems records what each FETCH of headers asked for.
+	headerItems []string
 	// dropFetches is how many FETCH commands still end in a lost connection.
 	dropFetches int
 	// onBreakdownFetch, when set, runs before the server answers a FETCH that
@@ -116,21 +120,33 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 			if drop {
 				return
 			}
-			set, items, _ := strings.Cut(rest, " ")
+			seqs, items, _ := strings.Cut(rest, " ")
 			if f.onBreakdownFetch != nil && strings.Contains(items, "ENVELOPE") {
 				f.onBreakdownFetch()
 			}
-			first, last, ranged := strings.Cut(set, ":")
+			first, last, ranged := strings.Cut(seqs, ":")
 			from, _ := strconv.Atoi(first)
 			to := from
 			if ranged {
 				to, _ = strconv.Atoi(last)
+			}
+			if strings.Contains(items, "HEADER.FIELDS") {
+				f.mu.Lock()
+				f.headerItems = append(f.headerItems, seqs+" "+items)
+				f.mu.Unlock()
 			}
 			for i, attrs := range f.boxes[selected] {
 				if i+1 < from || i+1 > to {
 					continue
 				}
 				if strings.Contains(items, "HEADER.FIELDS") {
+					flags := ""
+					if set := f.flags[selected]; strings.Contains(items, "FLAGS") {
+						if i < len(set) {
+							flags = set[i]
+						}
+						flags = "FLAGS (" + flags + ") "
+					}
 					header := "\r\n"
 					if ids := f.ids[selected]; i < len(ids) && ids[i] != "" {
 						line := ids[i]
@@ -139,7 +155,7 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 						}
 						header = line + "\r\n\r\n"
 					}
-					fmt.Fprintf(conn, "* %d FETCH (BODY[HEADER.FIELDS (MESSAGE-ID DATE)] {%d}\r\n%s)\r\n", i+1, len(header), header)
+					fmt.Fprintf(conn, "* %d FETCH (%sBODY[HEADER.FIELDS (MESSAGE-ID DATE)] {%d}\r\n%s)\r\n", i+1, flags, len(header), header)
 					continue
 				}
 				// Answer only what was asked for, as a real server does.
@@ -154,6 +170,8 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 				}
 				fmt.Fprintf(conn, "* %d FETCH (%s)\r\n", i+1, attrs)
 			}
+			ok()
+		case "NOOP":
 			ok()
 		case "LOGOUT":
 			fmt.Fprint(conn, "* BYE\r\n")

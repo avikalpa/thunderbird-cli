@@ -14,6 +14,7 @@ This file exists so a skill loader has an entry point. **The instructions live i
 tb doctor                       # what this machine can actually do
 tb q "what you are looking for" # one high-recall search; JSON when piped
 tb mail quota                   # how full each account is; read-only
+tb mail status                  # is local mail current; read-only, exit 0/1/2
 ```
 
 `tb q` searches every account and folder, refreshes a stale cache, ranks by
@@ -33,7 +34,7 @@ deliberate.
   operation, not a `tb` one.
 - **Linux (x86-64 or arm64) for full capability.** macOS and Windows builds ship
   and can read, search and cache, but direct send, credential storage,
-  `quota`, `authcheck` and `sentcheck` are compiled only on Linux with cgo and NSS
+  `quota`, `status`, `authcheck` and `sentcheck` are compiled only on Linux with cgo and NSS
   (`libnss3`, `libnspr4`). `tb update` is unsupported on Windows.
 - **A Thunderbird-family client, for `--sync` only.** Native `betterbird` or
   `thunderbird` on `PATH`, or the Flatpak. Betterbird is recommended. Reading and

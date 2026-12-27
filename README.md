@@ -38,6 +38,9 @@ you need Go 1.25 or newer: `go build -o bin/tb ./...`.
 
 - Finds Thunderbird and Betterbird profiles, including Flatpak installs, by itself.
 - Searches and reads mail with no mail client running.
+- Says whether local mail is current: `tb mail status` compares each account and folder with
+  the server without changing anything, and tells "behind" apart from "could not check"
+  ([how](docs/storage-and-sync.md#is-local-mail-current)).
 - Fetches new mail by briefly running the mail client when you ask for fresh results.
 - Sends and replies without opening a window for Gmail, Outlook, Yahoo and ordinary
   password-based accounts, and can confirm that the sent copy is in the account's Sent
@@ -48,8 +51,8 @@ you need Go 1.25 or newer: `go build -o bin/tb ./...`.
 ## Sharp edges
 
 - It needs an existing profile with mail in it. It does not create accounts.
-- Sending without a window, and the delivery checks, are Linux only. On macOS and Windows
-  the release builds can search and read.
+- Sending without a window, the delivery checks and `tb mail status` are Linux only. On macOS
+  and Windows the release builds can search and read.
 - `tb update` does not work on Windows yet; download a new release archive instead.
 - Fetching fresh mail needs a desktop session, a running mail client to join, or `Xvfb`.
 
