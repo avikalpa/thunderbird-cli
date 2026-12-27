@@ -701,7 +701,7 @@ func mailUsage() {
 	log.Println("  unified [--profile p] [--account/--ac email] [--limit N] [--query q] [--raw] [--sync] [--oldest] [--ignore-account a,b] [--ignore-folder x,y]  show a unified inbox list across accounts")
 	log.Println("  search <query> [--since/--ds YYYY-MM-DD] [--till/--dt YYYY-MM-DD] [--account/--ac email] [--to addr] [--folder name] [--refresh] [--full-rescan] [--raw] [--fuzzy]")
 	log.Println("  wait-code [--account email] [--to addr] [--from sender] [--query q] [--since spec] [--timeout 2m] [--interval 3s] [--mode auto|imap|local] [--code-regex re]")
-	log.Println("  offline [--profile p] [--account/--ac email] [--apply] [--marionette host:port]  report folders that have headers but no message bodies; --apply marks them for offline use and downloads them")
+	log.Println("  offline [--profile p] [--account/--ac email] [--apply] [--marionette host:port]  report folders without message bodies and junk folders not checked for new mail; --apply has the client fix and download them")
 	log.Println("  index [--profile p] [--folder f] [--account/--ac email] [--tail N]   prebuild cache for faster search")
 	log.Println("  fetch [--profile p] [--sync] [--prune] [--full] [--account/--ac email] [--folder f] [--max-messages N] [--tail N]  ingest mail into the configured cache backend")
 	log.Println("  sync [--profile p] [--timeout 90s] [--headless]  run Thunderbird/Betterbird sync without requiring a cache backend")

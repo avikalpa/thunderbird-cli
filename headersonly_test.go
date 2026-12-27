@@ -280,16 +280,33 @@ type fakeMarionette struct {
 	addr    string
 	args    chan []any
 	profile string
+	flags   map[string]int64 // what the client calls its folder flags
+	folders []map[string]any // the folders it lists
 }
 
-func newFakeMarionette(t *testing.T, profileDir string, accounts []string, applied offlineApplied) *fakeMarionette {
+// lists adds a folder to the client's folder list.
+func lists(path string, flags int) func(*fakeMarionette) {
+	return func(f *fakeMarionette) {
+		f.folders = append(f.folders, map[string]any{"path": path, "flags": flags})
+	}
+}
+
+func clientFlagNames() map[string]int64 {
+	return map[string]int64{"Mail": 0x4, "Virtual": 0x20, "ImapNoselect": 0x01000000,
+		"Offline": 0x08000000, "CheckNew": 0x20000000, "Junk": 0x40000000}
+}
+
+func newFakeMarionette(t *testing.T, profileDir string, accounts []string, applied offlineApplied, options ...func(*fakeMarionette)) *fakeMarionette {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	f := &fakeMarionette{addr: l.Addr().String(), args: make(chan []any, 8), profile: profileDir}
+	f := &fakeMarionette{addr: l.Addr().String(), args: make(chan []any, 8), profile: profileDir, flags: clientFlagNames()}
+	for _, o := range options {
+		o(f)
+	}
 	send := func(w io.Writer, v any) {
 		raw, _ := json.Marshal(v)
 		fmt.Fprintf(w, "%d:%s", len(raw), raw)
@@ -320,7 +337,7 @@ func newFakeMarionette(t *testing.T, profileDir string, accounts []string, appli
 				if msg[2] == "WebDriver:ExecuteScript" {
 					params := msg[3].(map[string]any)
 					if params["script"] == offlineProbeScript {
-						result = map[string]any{"value": map[string]any{"profile": f.profile, "accounts": accounts}}
+						result = map[string]any{"value": map[string]any{"profile": f.profile, "accounts": accounts, "flags": f.flags, "folders": f.folders}}
 					} else {
 						f.args <- params["args"].([]any)
 						result = map[string]any{"value": applied}
