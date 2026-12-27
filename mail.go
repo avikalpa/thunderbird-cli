@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3475,8 +3474,12 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	// With --thread this first pass only finds the message that matches; the
 	// conversation is collected afterwards, from all of these folders.
 	searched := boxes
+	restricted := folderLike != "" || accountEmail != ""
+	var plan indexedReadPlan
+	useIndex := false
 	if messageID != "" {
-		boxes = indexedFolderFirst(profile, messageID, boxes)
+		plan = planIndexedRead(profile, messageID, searched, query == "")
+		useIndex = plan.hasIndexed && (plan.inScope || !restricted)
 	}
 
 	// needle lets a Message-ID read skip the full MIME decode of every message
@@ -3489,6 +3492,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	count := 0
 	var skips skipTracker
 	var seed *threadMessage
+	var movedNote string
 	// A thread starts from one match; --limit then bounds the thread.
 	enough := func() bool {
 		if thread {
@@ -3496,46 +3500,104 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		}
 		return limit > 0 && count >= limit
 	}
-	for _, target := range boxes {
-		if enough() {
-			break
+	scanTargets := func(targets []Mailbox, onMatch func(foundIn string, opened int)) error {
+		opened := 0
+		for _, target := range targets {
+			if enough() {
+				break
+			}
+			opened++
+			targetAccount := accountEmail
+			if targetAccount == "" {
+				targetAccount = accountForPath(target.Path, dirToAccount)
+			}
+			err := scanFolder(target.Path, target.Name, func(raw []byte) bool {
+				return len(needle) == 0 || bytes.Contains(raw, needle)
+			}, func(summary MailSummary, bodyText string) bool {
+				if targetAccount != "" {
+					summary.Account = targetAccount
+				}
+				if !matchMessage(summary, bodyText, queryLower, messageID) {
+					return true
+				}
+				if onMatch != nil {
+					onMatch(target.Name, opened)
+					onMatch = nil
+				}
+				if thread {
+					seed = &threadMessage{summary, bodyText}
+				} else {
+					count++
+					if movedNote != "" {
+						fmt.Println(movedNote)
+						movedNote = ""
+					}
+					printFullMessage(summary, bodyText)
+					fmt.Println(strings.Repeat("-", 80))
+				}
+				return !enough()
+			})
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+				return err
+			}
+			if err != nil {
+				skips.note("show", target.Name, err)
+			}
 		}
-		targetAccount := accountEmail
-		if targetAccount == "" {
-			targetAccount = accountForPath(target.Path, dirToAccount)
+		return nil
+	}
+
+	var scanNote string
+	switch {
+	case useIndex && plan.statesOK && query == "":
+		if plan.inScope {
+			if err := scanTargets(plan.first, nil); err != nil {
+				return err
+			}
 		}
-		err := scanFolder(target.Path, target.Name, func(raw []byte) bool {
-			return len(needle) == 0 || bytes.Contains(raw, needle)
-		}, func(summary MailSummary, bodyText string) bool {
-			if targetAccount != "" {
-				summary.Account = targetAccount
+		if count == 0 && seed == nil {
+			missingDesc := fmt.Sprintf("indexed folder %q no longer has it", plan.msg.Folder)
+			if !plan.inScope {
+				missingDesc = fmt.Sprintf("indexed folder %q is no longer present", plan.msg.Folder)
 			}
-			if !matchMessage(summary, bodyText, queryLower, messageID) {
-				return true
+			if err := scanTargets(plan.changed, func(foundIn string, opened int) {
+				if plan.inScope {
+					movedNote = fmt.Sprintf("Note: message no longer in indexed folder %q; found in %q after checking %d changed folder(s) (%d unchanged folder(s) skipped).",
+						plan.msg.Folder, foundIn, opened, plan.skipped)
+				} else {
+					movedNote = fmt.Sprintf("Note: indexed folder %q is no longer present; found in %q after checking %d changed folder(s) (%d unchanged folder(s) skipped).",
+						plan.msg.Folder, foundIn, opened, plan.skipped)
+				}
+			}); err != nil {
+				return err
 			}
-			if thread {
-				seed = &threadMessage{summary, bodyText}
-			} else {
-				count++
-				printFullMessage(summary, bodyText)
-				fmt.Println(strings.Repeat("-", 80))
+			scanNote = fmt.Sprintf("%s; checked %d changed folder(s), skipped %d unchanged folder(s)",
+				missingDesc, len(plan.changed), plan.skipped)
+			if plan.skipped > 0 {
+				scanNote += "; another copy in a skipped folder was not checked"
 			}
-			return !enough()
-		})
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+		}
+	case useIndex:
+		ordered := make([]Mailbox, 0, len(plan.first)+len(plan.rest))
+		ordered = append(ordered, plan.first...)
+		ordered = append(ordered, plan.rest...)
+		if err := scanTargets(ordered, nil); err != nil {
 			return err
 		}
-		if err != nil {
-			skips.note("show", target.Name, err)
+	default:
+		if err := scanTargets(boxes, nil); err != nil {
+			return err
 		}
 	}
+
 	var found conversation
 	if seed != nil {
 		found = readConversation(profile, searched, *seed, accountEmail, dirToAccount, &skips)
 	}
 	skips.report()
 	missed := count == 0 && seed == nil
-	if missed && messageID != "" && printIndexedOnly(profile, messageID, searched, folderLike != "" || accountEmail != "") {
+	if missed && useIndex {
+		printIndexedOnlyMessage(plan.msg, scanNote)
 		return nil
 	}
 	if missed {
@@ -3543,6 +3605,9 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		return nil
 	}
 	if seed != nil {
+		if movedNote != "" {
+			fmt.Println(movedNote)
+		}
 		printThread(found, seed.summary.MessageID, limit, profileName)
 	}
 	return nil
@@ -3768,27 +3833,22 @@ func printFullMessage(m MailSummary, body string) {
 	fmt.Println(body)
 }
 
-// printIndexedOnly answers a read by Message-ID when no mail file holds the
-// message but the search index still lists it, which is how q can hit a message
-// that a scan of the folders cannot open. It prints what the index holds and
-// says the stored message is missing. It reports false when the index has no
-// such message in the folders the caller restricted the read to.
-func printIndexedOnly(profile Profile, messageID string, boxes []Mailbox, restricted bool) bool {
-	m, ok := indexedMessage(profile, messageID)
-	if !ok {
-		return false
-	}
-	if restricted && !slices.ContainsFunc(boxes, func(b Mailbox) bool { return b.Name == m.Folder }) {
-		return false
-	}
+// printIndexedOnlyMessage prints what the search index holds when no mail file
+// holds the message, under an explicit label stating it is no longer in the
+// mailbox. scanNote optionally records which folders were checked or skipped.
+func printIndexedOnlyMessage(m MailSummary, scanNote string) {
 	m.BodyMissing = bodyNotOnDisk
+	if scanNote != "" {
+		fmt.Printf("message no longer in mailbox; indexed text follows (%s)\n", scanNote)
+	} else {
+		fmt.Println("message no longer in mailbox; indexed text follows")
+	}
 	printFullMessage(m, "")
 	if strings.TrimSpace(m.Search) != "" {
 		fmt.Println("\nSearch index text (a lower-cased copy kept for searching, not the stored message):")
 		fmt.Println(m.Search)
 	}
 	fmt.Println(strings.Repeat("-", 80))
-	return true
 }
 
 func firstNonEmptyLine(body string) string {
@@ -3995,32 +4055,65 @@ func byteSize(n int64) string {
 	return fmt.Sprintf("%.1f%ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// indexedFolderFirst moves the folder the search index records for messageID
-// to the front of boxes, so a read by Message-ID usually opens one mailbox
-// instead of every mailbox in the profile. The order of the rest is kept, so
-// a stale or missing index entry still falls back to the full scan.
-func indexedFolderFirst(profile Profile, messageID string, boxes []Mailbox) []Mailbox {
-	m, ok := indexedMessage(profile, messageID)
-	if !ok {
-		return boxes
-	}
-	return preferFolder(boxes, m.Folder)
+type indexedReadPlan struct {
+	msg        MailSummary
+	hasIndexed bool
+	inScope    bool
+	first      []Mailbox
+	rest       []Mailbox
+	changed    []Mailbox
+	skipped    int
+	statesOK   bool
 }
 
-// indexedMessage returns the search index's row for a Message-ID.
-func indexedMessage(profile Profile, messageID string) (MailSummary, bool) {
+// planIndexedRead looks up messageID once in the search index, splits boxes
+// into the indexed folder and the rest, and (when checkStates is true) uses
+// folder size/mtime fingerprints to find which other folders changed since
+// indexing. Unchanged folders are safe to skip when the indexed folder no
+// longer holds the message, avoiding a full mailbox scan for deleted mail.
+func planIndexedRead(profile Profile, messageID string, boxes []Mailbox, checkStates bool) indexedReadPlan {
 	store, err := openStore()
 	if err != nil {
-		return MailSummary{}, false
+		return indexedReadPlan{}
 	}
 	defer store.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hits, err := store.Search(ctx, queryOptions{profile: profile.Name, messageID: strings.TrimSpace(messageID), limit: 1})
 	if err != nil || len(hits) == 0 {
-		return MailSummary{}, false
+		return indexedReadPlan{}
 	}
-	return hits[0], true
+	plan := indexedReadPlan{
+		msg:        hits[0],
+		hasIndexed: true,
+	}
+	for _, b := range boxes {
+		if !plan.inScope && b.Name == plan.msg.Folder {
+			plan.inScope = true
+			plan.first = append(plan.first, b)
+		} else {
+			plan.rest = append(plan.rest, b)
+		}
+	}
+	if !checkStates {
+		return plan
+	}
+	stale, _, err := folderStates(ctx, store, profile, plan.rest)
+	if err != nil {
+		return plan
+	}
+	staleSet := make(map[string]bool, len(stale))
+	for _, name := range stale {
+		staleSet[name] = true
+	}
+	for _, b := range plan.rest {
+		if staleSet[b.Name] {
+			plan.changed = append(plan.changed, b)
+		}
+	}
+	plan.skipped = len(plan.rest) - len(plan.changed)
+	plan.statesOK = true
+	return plan
 }
 
 // preferFolder returns boxes with the mailbox named folder first.

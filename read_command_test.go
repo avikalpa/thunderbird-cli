@@ -259,6 +259,7 @@ func TestIndexedMessageNoLongerOnDisk(t *testing.T) {
 	}
 	out := fx.sh(t, m.Read)
 	for _, want := range []string{
+		"message no longer in mailbox; indexed text follows",
 		"Subject: Debit card returned undelivered", "Message-ID: " + m.MessageID, "Folder: " + m.Folder,
 		"(" + bodyNotOnDisk + ")", "not the stored message", "could not find the address",
 	} {
@@ -266,7 +267,8 @@ func TestIndexedMessageNoLongerOnDisk(t *testing.T) {
 			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
 		}
 	}
-	if threaded := fx.sh(t, m.Read+" --thread"); !strings.Contains(threaded, "("+bodyNotOnDisk+")") {
+	if threaded := fx.sh(t, m.Read+" --thread"); !strings.Contains(threaded, "("+bodyNotOnDisk+")") ||
+		!strings.Contains(threaded, "message no longer in mailbox; indexed text follows") {
 		t.Fatalf("--thread:\n%s", threaded)
 	}
 
@@ -278,6 +280,166 @@ func TestIndexedMessageNoLongerOnDisk(t *testing.T) {
 	} {
 		if got := fx.sh(t, command); !strings.Contains(got, "No matches in") || strings.Contains(got, "Debit card") {
 			t.Fatalf("%s:\n%s", command, got)
+		}
+	}
+}
+
+func TestDeletedMessageSkipsUnchangedFolders(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	sent := filepath.Join(filepath.Dir(fx.inbox), "Sent")
+	appendMessage(t, fx.inbox, rawMessage("deleted-alert", "Account alert notice", "Synthetic withdrawal alert for forty units.\r\n\r\n"))
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	rewrite(t, sent, rawMessage("sent-1", "Greeting", "Hello.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Delete the message from its indexed folder without touching Archive or Sent.
+	rewrite(t, fx.inbox, rawMessage("other", "Branch notice", "Closed on Sunday.\r\n\r\n"))
+
+	m := fx.hit(t, "synthetic withdrawal alert")
+	out := fx.sh(t, m.Read)
+	for _, want := range []string{
+		"message no longer in mailbox; indexed text follows",
+		"checked 0 changed folder(s), skipped 3 unchanged folder(s)",
+		"another copy in a skipped folder was not checked",
+		"synthetic withdrawal alert for forty units",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
+		}
+	}
+}
+
+func TestDeletedIndexedCopyStatesSkippedFolderCaveat(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	dup := rawMessage("dup-copy", "Shared receipt notice", "Duplicate copy text kept in both folders.\r\n\r\n")
+	appendMessage(t, fx.inbox, dup)
+	rewrite(t, archive, dup)
+	fx.ingest(t)
+
+	// Delete the indexed copy (whichever folder the index recorded) without
+	// touching the other folder that still holds the duplicate.
+	m := fx.hit(t, "duplicate copy text")
+	indexedPath := fx.inbox
+	if strings.HasSuffix(m.Folder, "/Archive") {
+		indexedPath = archive
+	}
+	rewrite(t, indexedPath, rawMessage("other", "Branch notice", "Closed on Sunday.\r\n\r\n"))
+
+	out := fx.sh(t, m.Read)
+	for _, want := range []string{
+		"message no longer in mailbox; indexed text follows",
+		"another copy in a skipped folder was not checked",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
+		}
+	}
+}
+
+func TestExpungedSourceRecordFallsThroughToMovedFolder(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	moved := rawMessage("expunged-move", "Courier update", "Live copy stored in Archive.\r\n\r\n")
+	appendMessage(t, fx.inbox, moved)
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Simulate a pre-compaction Thunderbird move: source keeps an expunged
+	// record (X-Mozilla-Status: 0008), destination gets the live copy.
+	expunged := strings.Replace(moved, "Subject:", "X-Mozilla-Status: 0008\r\nSubject:", 1)
+	rewrite(t, fx.inbox, expunged)
+	appendMessage(t, archive, moved)
+
+	out := fx.sh(t, "tb read --message-id '<expunged-move@bank.example.test>' --profile 'watch-profile'")
+	for _, want := range []string{
+		`Note: message no longer in indexed folder "ImapMail/mail.example-1.test/INBOX"; found in "ImapMail/mail.example-1.test/Archive" after checking 1 changed folder(s)`,
+		"Folder: ImapMail/mail.example-1.test/Archive",
+		"Live copy stored in Archive.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expunged move read lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestMovedMessageCountsOnlyOpenedFolders(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	sent := filepath.Join(filepath.Dir(fx.inbox), "Sent")
+	moved := rawMessage("opened-count", "Parcel dispatch note", "Found in first changed folder.\r\n\r\n")
+	appendMessage(t, fx.inbox, moved)
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	rewrite(t, sent, rawMessage("sent-1", "Greeting", "Hello.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Modify both Archive and Sent so there are two changed candidates; the
+	// match sits in Archive, so the default read should stop after 1 folder.
+	rewrite(t, fx.inbox, rawMessage("other", "Branch notice", "Closed on Sunday.\r\n\r\n"))
+	appendMessage(t, archive, moved)
+	appendMessage(t, sent, rawMessage("sent-2", "Followup", "Unrelated.\r\n\r\n"))
+
+	out := fx.sh(t, "tb read --message-id '<opened-count@bank.example.test>' --profile 'watch-profile'")
+	want := `after checking 1 changed folder(s) (1 unchanged folder(s) skipped).`
+	if !strings.Contains(out, want) {
+		t.Fatalf("expected opened count %q:\n%s", want, out)
+	}
+	if strings.Contains(out, "after checking 2 changed folder(s)") {
+		t.Fatalf("move note overcounted unopened candidate folders:\n%s", out)
+	}
+}
+
+func TestMovedMessageFoundInChangedFolder(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	sent := filepath.Join(filepath.Dir(fx.inbox), "Sent")
+	moved := rawMessage("moved-notice", "Parcel tracking update", "Your parcel arrived at the depot.\r\n\r\n")
+	appendMessage(t, fx.inbox, moved)
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	rewrite(t, sent, rawMessage("sent-1", "Greeting", "Hello.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Move the message from INBOX to Archive without re-indexing; leave Sent
+	// and the second account's INBOX untouched.
+	rewrite(t, fx.inbox, rawMessage("other", "Branch notice", "Closed on Sunday.\r\n\r\n"))
+	appendMessage(t, archive, moved)
+
+	out := fx.sh(t, "tb read --message-id '<moved-notice@bank.example.test>' --profile 'watch-profile'")
+	for _, want := range []string{
+		`Note: message no longer in indexed folder "ImapMail/mail.example-1.test/INBOX"; found in "ImapMail/mail.example-1.test/Archive" after checking 1 changed folder(s) (2 unchanged folder(s) skipped).`,
+		"Your parcel arrived at the depot.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("moved message read lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "message no longer in mailbox; indexed text follows") {
+		t.Fatalf("moved message should be read from disk, not marked missing:\n%s", out)
+	}
+}
+
+func TestDeletedMessageWhenIndexedFolderRemoved(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	appendMessage(t, fx.inbox, rawMessage("stay-1", "Branch notice", "Closed on Sunday.\r\n\r\n"))
+	rewrite(t, archive, rawMessage("gone-folder-msg", "Archived reminder", "Synthetic reminder text for renewal.\r\n\r\n"))
+	fx.ingest(t)
+
+	if err := os.Remove(archive); err != nil {
+		t.Fatalf("remove archive: %v", err)
+	}
+
+	m := fx.hit(t, "synthetic reminder renewal")
+	out := fx.sh(t, m.Read)
+	for _, want := range []string{
+		"message no longer in mailbox; indexed text follows",
+		"is no longer present",
+		"skipped 2 unchanged folder(s)",
+		"synthetic reminder text for renewal",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%s: output lacks %q:\n%s", m.Read, want, out)
 		}
 	}
 }

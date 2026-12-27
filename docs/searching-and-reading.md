@@ -59,11 +59,14 @@ When you type an ID yourself, put it in single quotes, or in double quotes in cm
 With `--body`, a message with no body to include carries a `body_missing` field that says why:
 the mail file holds only its headers, it has no plain-text or HTML part, or the search index
 still lists a message that `tb` did not find in the folder it records. In the last case `tb read`
-looks through the other folders too. If none holds the message, it prints the headers from the
-index, says that no body is stored, and prints the index's lower-cased search text under a label
-of its own. That text helps you see what the message said, but it is not the stored message.
-A rebuild that prunes (`tb mail fetch --prune`, or `tb search --full-rescan`) removes such index
-entries, so save anything you need from them first.
+checks only the other folders whose size or modification time changed since indexing and skips
+unchanged ones. If a changed folder now holds the message, `tb read` prints it with a note
+naming both folders and how many folders were skipped. Otherwise it prints the headers and the
+index's lower-cased search text under `message no longer in mailbox; indexed text follows` along
+with the folder counts (noting when unchanged skipped folders were not checked, because another
+copy in a skipped folder would not be seen). That text helps you see what the message said, but it is not the stored
+message. A rebuild that prunes (`tb mail fetch --prune`, or `tb search --full-rescan`) removes
+such index entries, so save anything you need from them first.
 
 Results also carry their scope: the profile, account, folders searched and the age of the cache.
 An empty result therefore tells you where `tb` looked, so "no matches" is never confused with

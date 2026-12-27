@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/mail"
 	"os"
+	"strconv"
+	"strings"
 )
 
 // Reading a conversation has to get through mailboxes of gigabytes to find a
@@ -91,7 +93,7 @@ func scanFolder(path, name string, want func(raw []byte) bool, found func(MailSu
 	}
 	defer f.Close()
 	return splitMbox(f, maxMessageBytes, func(raw []byte) bool {
-		if !want(raw) {
+		if !want(raw) || isExpunged(raw) {
 			return true
 		}
 		reader, _, err := newMailboxReader(bytes.NewReader(raw))
@@ -135,4 +137,20 @@ func headerOf(raw []byte) (mail.Header, bool) {
 		return nil, false
 	}
 	return msg.Header, true
+}
+
+// isExpunged reports whether an mbox record carries Thunderbird's expunged
+// flag (X-Mozilla-Status bit 0x8), meaning the message was deleted or moved
+// and remains in the file only until the folder is compacted.
+func isExpunged(raw []byte) bool {
+	head, ok := headerOf(raw)
+	if !ok {
+		return false
+	}
+	status := strings.TrimSpace(head.Get("X-Mozilla-Status"))
+	if status == "" {
+		return false
+	}
+	flags, err := strconv.ParseUint(status, 16, 32)
+	return err == nil && flags&0x8 != 0
 }
