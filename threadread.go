@@ -19,8 +19,9 @@ import (
 // the index cannot be relied on every folder in scope is read instead.
 
 type threadMessage struct {
-	summary MailSummary
-	body    string
+	summary  MailSummary
+	body     string
+	expunged bool
 }
 
 // folderPlan is which of the folders in scope to open for a conversation.
@@ -138,18 +139,18 @@ func readSubject(boxes []Mailbox, subject, accountEmail string, dirToAccount map
 				account = accountForPath(target.Path, dirToAccount)
 			}
 			decode := new(mime.WordDecoder)
-			errs[i] = scanFolder(target.Path, target.Name, func(raw []byte) bool {
+			errs[i] = scanFolderWithExpunged(target.Path, target.Name, func(raw []byte) bool {
 				head, ok := headerOf(raw)
 				if !ok {
 					return false
 				}
 				got, _ := decode.DecodeHeader(head.Get("Subject"))
 				return normalizeSubject(strings.TrimSpace(got)) == subject
-			}, func(summary MailSummary, body string) bool {
+			}, func(summary MailSummary, body string, expunged bool) bool {
 				if account != "" {
 					summary.Account = account
 				}
-				found[i] = append(found[i], threadMessage{summary, body})
+				found[i] = append(found[i], threadMessage{summary: summary, body: body, expunged: expunged})
 				return true
 			})
 		}()
@@ -170,6 +171,9 @@ type conversation struct {
 	// shares its subject and nothing else. Both are oldest first.
 	thread, unlinked []MailSummary
 	bodies           map[string]string
+	// expunged marks Message-IDs whose only available copy is marked deleted
+	// in its mail file and not yet compacted.
+	expunged map[string]bool
 	// fallback says why every folder was read although the index was asked.
 	fallback string
 	// unread names the folders that could not be read, so may hold more.
@@ -178,7 +182,7 @@ type conversation struct {
 
 // readConversation collects the conversation of seed from the folders in boxes.
 func readConversation(profile Profile, boxes []Mailbox, seed threadMessage, accountEmail string, dirToAccount map[string]string, skips *skipTracker) conversation {
-	out := conversation{bodies: map[string]string{}}
+	out := conversation{bodies: map[string]string{}, expunged: map[string]bool{}}
 	var messages []threadMessage
 	if subject := normalizeSubject(seed.summary.Subject); strings.TrimSpace(subject) != "" {
 		plan := planThread(profile, boxes, seed.summary)
@@ -213,11 +217,33 @@ func readConversation(profile Profile, boxes []Mailbox, seed threadMessage, acco
 			messages, out.unread = append(messages, more...), append(out.unread, unread...)
 		}
 	}
-	candidates := make([]MailSummary, 0, len(messages))
-	for _, m := range append([]threadMessage{seed}, messages...) {
-		candidates = append(candidates, m.summary)
-		if _, ok := out.bodies[bareMessageID(m.summary.MessageID)]; !ok {
-			out.bodies[bareMessageID(m.summary.MessageID)] = m.body
+	all := make([]threadMessage, 0, len(messages)+1)
+	all = append(all, seed)
+	all = append(all, messages...)
+	candidates := make([]MailSummary, 0, len(all))
+	// Prefer live copies over expunged records of the same Message-ID.
+	for _, m := range all {
+		if m.expunged {
+			continue
+		}
+		id := bareMessageID(m.summary.MessageID)
+		if _, ok := out.bodies[id]; !ok {
+			out.bodies[id] = m.body
+			candidates = append(candidates, m.summary)
+		}
+		if seed.expunged && id == bareMessageID(seed.summary.MessageID) {
+			seed = m
+		}
+	}
+	for _, m := range all {
+		if !m.expunged {
+			continue
+		}
+		id := bareMessageID(m.summary.MessageID)
+		if _, ok := out.bodies[id]; !ok {
+			out.bodies[id] = m.body
+			out.expunged[id] = true
+			candidates = append(candidates, m.summary)
 		}
 	}
 	out.thread, out.unlinked = threadOf(seed.summary, candidates)
@@ -248,6 +274,9 @@ func printThread(c conversation, matched string, limit int, profileName string) 
 		fmt.Println(strings.Repeat("-", 80))
 	}
 	for _, m := range thread {
+		if c.expunged[bareMessageID(m.MessageID)] {
+			fmt.Printf("Note: message is marked deleted in %q and not yet compacted; no live copy was found.\n", m.Folder)
+		}
 		printFullMessage(m, c.bodies[bareMessageID(m.MessageID)])
 		fmt.Println(strings.Repeat("-", 80))
 	}

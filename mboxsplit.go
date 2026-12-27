@@ -84,18 +84,32 @@ func splitMbox(r io.Reader, keep int, fn func(raw []byte) bool) error {
 	}
 }
 
-// scanFolder parses the messages of the mbox file at path that want accepts, as
-// the file holds them, and hands each to found until found returns false.
+// scanFolder parses the live (non-expunged) messages of the mbox file at path
+// that want accepts, as the file holds them, and hands each to found until
+// found returns false.
 func scanFolder(path, name string, want func(raw []byte) bool, found func(MailSummary, string) bool) error {
+	return scanFolderWithExpunged(path, name, want, func(summary MailSummary, body string, expunged bool) bool {
+		if expunged {
+			return true
+		}
+		return found(summary, body)
+	})
+}
+
+// scanFolderWithExpunged parses every message of the mbox file at path that
+// want accepts, including records carrying Thunderbird's expunged flag
+// (X-Mozilla-Status bit 0x8), and reports that flag to found.
+func scanFolderWithExpunged(path, name string, want func(raw []byte) bool, found func(MailSummary, string, bool) bool) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	return splitMbox(f, maxMessageBytes, func(raw []byte) bool {
-		if !want(raw) || isExpunged(raw) {
+		if !want(raw) {
 			return true
 		}
+		expunged := isExpunged(raw)
 		reader, _, err := newMailboxReader(bytes.NewReader(raw))
 		if err != nil {
 			return true
@@ -108,7 +122,7 @@ func scanFolder(path, name string, want func(raw []byte) bool, found func(MailSu
 		if err != nil {
 			return true
 		}
-		return found(summary, body)
+		return found(summary, body, expunged)
 	})
 }
 

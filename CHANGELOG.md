@@ -6,6 +6,22 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb read` reads deleted messages instead of reporting no match.** When a
+  message has been removed from its indexed folder, `tb read --message-id`
+  checks only the folders whose size or modification time changed since
+  indexing (skipping unchanged folders), prints the stored message with a note
+  if a changed folder holds it, or falls back to the index's headers and
+  lower-cased search text under `message no longer in mailbox; indexed text
+  follows`. When a message is still in its folder file but marked deleted
+  (`X-Mozilla-Status` bit `0x8`, not yet compacted), `tb read` still prefers
+  any live copy; if none exists, `--message-id`, `--query`, and `--thread`
+  print the stored record labelled as deleted and not yet compacted instead of
+  omitting it or falling back to index text.
+
+  ```bash
+  tb read --message-id '<message-id-from-the-results>'
+  ```
+
 - **`tb mail status` says whether local mail is current.** A mailbox file that
   had not changed for days could mean a quiet account or a broken one, and
   telling them apart took a script. The new verb asks the server: per account

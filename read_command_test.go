@@ -451,3 +451,82 @@ func TestBodyMissingReasonForMessageWithoutText(t *testing.T) {
 		t.Fatalf("body %q, reason %q, err %v", body, summary.BodyMissing, err)
 	}
 }
+
+func TestExpungedOnlyMessageReadByID(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	original := rawMessage("expunged-only-id", "Local invoice", "Full Stored Body With Case.\r\n\r\n")
+	appendMessage(t, fx.inbox, original)
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Mark deleted without compacting; no other copy exists.
+	expunged := strings.Replace(original, "Subject:", "X-Mozilla-Status: 0008\r\nSubject:", 1)
+	rewrite(t, fx.inbox, expunged)
+
+	out := fx.sh(t, "tb read --message-id '<expunged-only-id@bank.example.test>' --profile 'watch-profile'")
+	for _, want := range []string{
+		`Note: message is marked deleted in "ImapMail/mail.example-1.test/INBOX" and not yet compacted; no live copy was found`,
+		"Full Stored Body With Case.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expunged-only --message-id read lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "message no longer in mailbox; indexed text follows") {
+		t.Fatalf("expunged-only --message-id fell back to indexed text:\n%s", out)
+	}
+}
+
+func TestExpungedOnlyMessageReadByQuery(t *testing.T) {
+	fx := newShellFixture(t)
+	original := rawMessage("expunged-only-query", "Deleted notice", "UniqueUncompactedQueryToken body.\r\n\r\n")
+	expunged := strings.Replace(original, "Subject:", "X-Mozilla-Status: 0008\r\nSubject:", 1)
+	rewrite(t, fx.inbox, expunged)
+
+	out := fx.sh(t, "tb read --folder INBOX --query 'UniqueUncompactedQueryToken' --profile 'watch-profile'")
+	for _, want := range []string{
+		`Note: message is marked deleted in "ImapMail/mail.example-1.test/INBOX" and not yet compacted; no live copy was found.`,
+		"UniqueUncompactedQueryToken body.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expunged-only --query read lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "No matches") {
+		t.Fatalf("expunged-only --query returned no matches:\n%s", out)
+	}
+}
+
+func TestExpungedEarlierMessageIncludedInThread(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	first := rawMessage("thread-first", "Project Schedule", "Earlier Deleted Message Body.\r\n\r\n")
+	second := strings.Replace(
+		rawMessage("thread-second", "Re: Project Schedule", "Later Live Reply Body.\r\n\r\n"),
+		"Subject:",
+		"In-Reply-To: <thread-first@bank.example.test>\r\nReferences: <thread-first@bank.example.test>\r\nSubject:",
+		1,
+	)
+	rewrite(t, fx.inbox, first+second)
+	rewrite(t, archive, rawMessage("arch-1", "Old receipt", "Receipt text.\r\n\r\n"))
+	fx.ingest(t)
+
+	// Mark the earlier message deleted without compacting; reply stays live.
+	firstExpunged := strings.Replace(first, "Subject:", "X-Mozilla-Status: 0008\r\nSubject:", 1)
+	rewrite(t, fx.inbox, firstExpunged+second)
+
+	out := fx.sh(t, "tb read --message-id '<thread-second@bank.example.test>' --thread --profile 'watch-profile'")
+	for _, want := range []string{
+		`Note: message is marked deleted in "ImapMail/mail.example-1.test/INBOX" and not yet compacted; no live copy was found.`,
+		"Earlier Deleted Message Body.",
+		"Later Live Reply Body.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("thread read with expunged earlier message lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "so every folder in scope was read") {
+		t.Fatalf("thread read fell back to scanning every folder in scope:\n%s", out)
+	}
+}

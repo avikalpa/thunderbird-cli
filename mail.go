@@ -3492,6 +3492,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	count := 0
 	var skips skipTracker
 	var seed *threadMessage
+	var expungedMatches []threadMessage
 	var movedNote string
 	// A thread starts from one match; --limit then bounds the thread.
 	enough := func() bool {
@@ -3511,13 +3512,17 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 			if targetAccount == "" {
 				targetAccount = accountForPath(target.Path, dirToAccount)
 			}
-			err := scanFolder(target.Path, target.Name, func(raw []byte) bool {
+			err := scanFolderWithExpunged(target.Path, target.Name, func(raw []byte) bool {
 				return len(needle) == 0 || bytes.Contains(raw, needle)
-			}, func(summary MailSummary, bodyText string) bool {
+			}, func(summary MailSummary, bodyText string, expunged bool) bool {
 				if targetAccount != "" {
 					summary.Account = targetAccount
 				}
 				if !matchMessage(summary, bodyText, queryLower, messageID) {
+					return true
+				}
+				if expunged {
+					expungedMatches = append(expungedMatches, threadMessage{summary: summary, body: bodyText, expunged: true})
 					return true
 				}
 				if onMatch != nil {
@@ -3525,7 +3530,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 					onMatch = nil
 				}
 				if thread {
-					seed = &threadMessage{summary, bodyText}
+					seed = &threadMessage{summary: summary, body: bodyText}
 				} else {
 					count++
 					if movedNote != "" {
@@ -3587,6 +3592,23 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	default:
 		if err := scanTargets(boxes, nil); err != nil {
 			return err
+		}
+	}
+
+	if count == 0 && seed == nil && len(expungedMatches) > 0 {
+		if thread {
+			seed = &expungedMatches[0]
+		} else {
+			toPrint := expungedMatches
+			if limit > 0 && len(toPrint) > limit {
+				toPrint = toPrint[:limit]
+			}
+			for _, m := range toPrint {
+				count++
+				fmt.Println(deletedInFileNote(m.summary.Folder, useIndex && plan.statesOK && query == "", len(plan.changed), plan.skipped))
+				printFullMessage(m.summary, m.body)
+				fmt.Println(strings.Repeat("-", 80))
+			}
 		}
 	}
 
@@ -3831,6 +3853,18 @@ func printFullMessage(m MailSummary, body string) {
 		body = "(" + m.BodyMissing + ")"
 	}
 	fmt.Println(body)
+}
+
+func deletedInFileNote(folder string, checkedChanged bool, changedCount, skippedCount int) string {
+	note := fmt.Sprintf("Note: message is marked deleted in %q and not yet compacted; no live copy was found", folder)
+	if checkedChanged {
+		note += fmt.Sprintf(" (checked %d changed folder(s), skipped %d unchanged folder(s)", changedCount, skippedCount)
+		if skippedCount > 0 {
+			note += "; another copy in a skipped folder was not checked"
+		}
+		note += ")"
+	}
+	return note + "."
 }
 
 // printIndexedOnlyMessage prints what the search index holds when no mail file

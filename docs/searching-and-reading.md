@@ -60,8 +60,11 @@ With `--body`, a message with no body to include carries a `body_missing` field 
 the mail file holds only its headers, it has no plain-text or HTML part, or the search index
 still lists a message that `tb` did not find in the folder it records. In the last case `tb read`
 checks only the other folders whose size or modification time changed since indexing and skips
-unchanged ones. If a changed folder now holds the message, `tb read` prints it with a note
-naming both folders and how many folders were skipped. Otherwise it prints the headers and the
+unchanged ones. If a changed folder now holds a live copy of the message, `tb read` prints it with a note
+naming both folders and how many folders were skipped. If no live copy exists but a folder file
+still holds a record marked deleted and not yet compacted (`X-Mozilla-Status` bit `0x8`),
+`tb read` prints that stored message labelled as deleted and not yet compacted (for
+`--message-id`, `--query`, and `--thread`). Otherwise it prints the headers and the
 index's lower-cased search text under `message no longer in mailbox; indexed text follows` along
 with the folder counts (noting when unchanged skipped folders were not checked, because another
 copy in a skipped folder would not be seen). That text helps you see what the message said, but it is not the stored
