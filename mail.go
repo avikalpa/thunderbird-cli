@@ -676,7 +676,7 @@ func mailMain(args []string) {
 		limit := cmd.Int("limit", 1, fmt.Sprintf("max messages to display; with --thread, of the conversation (then %d unless given, 0 for all)", readThreadLimit))
 		account := cmd.String("account", "", "filter by account email")
 		accountShort := cmd.String("ac", "", "alias for --account")
-		thread := cmd.Bool("thread", false, "show the conversation (same subject) of the first match, oldest first")
+		thread := cmd.Bool("thread", false, "show the conversation of the first match (same subject, linked by reply headers), oldest first")
 		saveAttach := cmd.String("save-attachments", "", "write the message's attachments into this directory")
 		cmd.Parse(args[1:])
 		if err := flagFromB64("message-id", messageID, *messageIDB64); err != nil {
@@ -3466,54 +3466,18 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		if enough() {
 			break
 		}
-		f, err := os.Open(target.Path)
-		if err != nil {
-			return err
-		}
-		reader, _, err := newMailboxReader(f)
-		if err != nil {
-			skips.note("show", target.Name, err)
-			_ = f.Close()
-			continue
-		}
 		targetAccount := accountEmail
 		if targetAccount == "" {
 			targetAccount = accountForPath(target.Path, dirToAccount)
 		}
-		for {
-			if enough() {
-				break
-			}
-			msgReader, err := reader.NextMessage()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				// A read error repeats; leave this folder.
-				skips.note("show", target.Name, err)
-				break
-			}
-			var src io.Reader = msgReader
-			if len(needle) > 0 {
-				raw, err := io.ReadAll(msgReader)
-				if err != nil {
-					skips.note("show", target.Name, err)
-					continue
-				}
-				if !bytes.Contains(raw, needle) {
-					continue
-				}
-				src = bytes.NewReader(raw)
-			}
-			summary, bodyText, err := parseMessageFull(src, target.Name)
-			if err != nil {
-				continue
-			}
+		err := scanFolder(target.Path, target.Name, func(raw []byte) bool {
+			return len(needle) == 0 || bytes.Contains(raw, needle)
+		}, func(summary MailSummary, bodyText string) bool {
 			if targetAccount != "" {
 				summary.Account = targetAccount
 			}
 			if !matchMessage(summary, bodyText, queryLower, messageID) {
-				continue
+				return true
 			}
 			if thread {
 				seed = &threadMessage{summary, bodyText}
@@ -3522,15 +3486,18 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 				printFullMessage(summary, bodyText)
 				fmt.Println(strings.Repeat("-", 80))
 			}
-		}
-		_ = f.Close()
-	}
-	var conversation []threadMessage
-	if seed != nil {
-		conversation, err = threadFromFiles(searched, *seed, accountEmail, dirToAccount, &skips)
-		if err != nil {
+			return !enough()
+		})
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			return err
 		}
+		if err != nil {
+			skips.note("show", target.Name, err)
+		}
+	}
+	var found conversation
+	if seed != nil {
+		found = readConversation(profile, searched, *seed, accountEmail, dirToAccount, &skips)
 	}
 	skips.report()
 	missed := count == 0 && seed == nil
@@ -3542,7 +3509,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		return nil
 	}
 	if seed != nil {
-		printThread(conversation, seed.summary.MessageID, limit)
+		printThread(found, seed.summary.MessageID, limit, profileName)
 	}
 	return nil
 }
@@ -3550,99 +3517,6 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 // readThreadLimit bounds `tb read --thread` when --limit is not given. A real
 // conversation fits; a subject that automated mail repeats does not flood.
 const readThreadLimit = 50
-
-type threadMessage struct {
-	summary MailSummary
-	body    string
-}
-
-// threadFromFiles returns the messages of boxes that share seed's normalised
-// subject, once each and oldest first. seed is among them.
-func threadFromFiles(boxes []Mailbox, seed threadMessage, accountEmail string, dirToAccount map[string]string, skips *skipTracker) ([]threadMessage, error) {
-	out := []threadMessage{seed}
-	subject := normalizeSubject(seed.summary.Subject)
-	if strings.TrimSpace(subject) == "" {
-		return out, nil
-	}
-	seen := map[string]bool{bareMessageID(seed.summary.MessageID): true}
-	decode := new(mime.WordDecoder)
-	for _, target := range boxes {
-		f, err := os.Open(target.Path)
-		if err != nil {
-			return nil, err
-		}
-		reader, _, err := newMailboxReader(f)
-		if err != nil {
-			skips.note("show", target.Name, err)
-			_ = f.Close()
-			continue
-		}
-		account := accountEmail
-		if account == "" {
-			account = accountForPath(target.Path, dirToAccount)
-		}
-		for {
-			msgReader, err := reader.NextMessage()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				// A read error repeats; leave this folder.
-				skips.note("show", target.Name, err)
-				break
-			}
-			raw, err := io.ReadAll(io.LimitReader(msgReader, maxMessageBytes))
-			if err != nil {
-				skips.note("show", target.Name, err)
-				continue
-			}
-			// The subject alone decides, so read the headers before decoding
-			// the rest.
-			head, err := mail.ReadMessage(bytes.NewReader(raw))
-			if err != nil {
-				continue
-			}
-			got, _ := decode.DecodeHeader(head.Header.Get("Subject"))
-			if normalizeSubject(strings.TrimSpace(got)) != subject {
-				continue
-			}
-			summary, body, err := parseMessageFull(bytes.NewReader(raw), target.Name)
-			if err != nil || seen[bareMessageID(summary.MessageID)] {
-				continue
-			}
-			seen[bareMessageID(summary.MessageID)] = true
-			if account != "" {
-				summary.Account = account
-			}
-			out = append(out, threadMessage{summary, body})
-		}
-		_ = f.Close()
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].summary.When.Before(out[j].summary.When) })
-	return out, nil
-}
-
-// printThread prints a conversation oldest first. One longer than limit keeps
-// the message that matched and the newest others, and says so before anything
-// else, so that a reader who sees only the start knows. limit <= 0 is no limit.
-func printThread(conversation []threadMessage, matched string, limit int) {
-	summaries := make([]MailSummary, len(conversation))
-	bodies := map[string]string{}
-	for i, m := range conversation {
-		summaries[i] = m.summary
-		bodies[m.summary.MessageID] = m.body
-	}
-	if total := len(summaries); limit > 0 && total > limit {
-		summaries = cutThread(summaries, matched, limit)
-		fmt.Printf("Thread cut: %d of %d messages with this subject are printed (the one that matched and the newest), %d omitted. Raise --limit, or give --limit 0 for all.\n",
-			len(summaries), total, total-len(summaries))
-		fmt.Println(strings.Repeat("-", 80))
-	}
-	for _, m := range summaries {
-		printFullMessage(m, bodies[m.MessageID])
-		fmt.Println(strings.Repeat("-", 80))
-	}
-}
 
 func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
 	msg, err := mail.ReadMessage(io.LimitReader(r, maxMessageBytes))
@@ -3746,6 +3620,9 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
 		Snippet:    snippetFromBody(plain, alt),
 		When:       whenTime,
+
+		InReplyTo:  strings.TrimSpace(msg.Header.Get("In-Reply-To")),
+		References: strings.TrimSpace(msg.Header.Get("References")),
 
 		BodyMissing: bodyMissing,
 	}, bodyText, nil

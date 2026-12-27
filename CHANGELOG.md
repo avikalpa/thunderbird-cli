@@ -6,6 +6,22 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb read --thread` answers in seconds.** It read every mailbox in the
+  profile; now the search index names the folders that hold the conversation and
+  only those, and any that changed since indexing, are opened. On a profile of
+  about 11 GB, conversations that took 60 to 85 seconds took under 10, most of
+  them under 3. Reading every folder, still done when the index cannot be relied
+  on and announced when it is, fell from about 65 seconds to about 30.
+
+  ```bash
+  tb read --message-id '<message-id-from-the-results>' --thread
+  ```
+
+  Reply headers now decide what belongs to the conversation, as in
+  `tb q --thread`. Messages that only share the subject are no longer printed in
+  full: they are listed after the conversation, each with the command that reads
+  it.
+
 - **A junk folder that is no longer checked for new mail is now reported.** The
   client's "check all folders" passes over junk, so a junk folder without its
   own setting goes quiet without an error. `tb q` lists such folders in

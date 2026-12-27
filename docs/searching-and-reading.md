@@ -224,10 +224,21 @@ search on the original service address missed it, and the sequence that found it
 way once a listing has given you one. Otherwise you can match a substring of the subject, sender
 or body within a folder, and `--thread` shows the whole conversation of the first match.
 
-A conversation here is every message with the same subject (ignoring `Re:` and `Fwd:`) in the
-folders being read, printed oldest first. Up to 50 are printed; `--limit` changes that and
-`--limit 0` prints all. A cut conversation keeps the message that matched and the newest others,
-and the first line says how many were left out.
+A conversation here is what `tb q --thread` calls one: the messages that share the subject
+(ignoring `Re:` and `Fwd:`) and that reply headers link to the message that matched. They are
+printed in full, oldest first. Up to 50 are printed; `--limit` changes that and `--limit 0` prints
+all. A cut conversation keeps the message that matched and the newest others, and the first line
+says how many were left out. Messages with the same subject that no reply header links are listed
+after it, each with the command that reads it. A reply from a client that writes no reply headers
+is in that list, so read it before concluding that nobody answered.
+
+The search index chooses which folders to open, so a read usually takes seconds rather than
+reading every mailbox. The messages themselves come from the mail files, and folders that changed
+since they were indexed are read as well. When the index is missing, unreadable, out of date for
+every folder, or lists a message that its folder no longer holds, every folder in scope is read
+and the output says why. That takes longer, on a large profile more than half a minute, so give
+a caller a timeout of a few minutes. One fault is not detected: an index that has silently lost
+some rows of a folder that did not change. `tb mail fetch --full` rebuilds it.
 
 ```bash
 tb mail show --profile default --folder INBOX --query "security review" --limit 1
