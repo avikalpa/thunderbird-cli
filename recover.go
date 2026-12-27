@@ -122,7 +122,21 @@ var (
 	separatorRe = regexp.MustCompile(`^From .*\b\d{1,2}:\d{2}(:\d{2})?\b.*\b\d{4}\s*$`)
 	// quoteIntroRe matches the lines that announce a copy of another message.
 	quoteIntroRe = regexp.MustCompile(`(?i)^(-{3,}|={3,}|_{3,})|forwarded message|original message|copy of the message|below this line`)
+	// headerTalkRe matches a letter that is talking about mail headers, and so
+	// may well be about to show one.
+	headerTalkRe = regexp.MustCompile(`(?i)\bheaders?\b|return-path|delivered-to|received:|received line|envelope|message source`)
 )
+
+// Two servers' clocks may disagree a little, and a message may wait at one for a
+// while.
+const (
+	hopClockSkew = 5 * time.Minute
+	hopLongest   = 24 * time.Hour
+)
+
+// introLines is how far above a header block to look for words that say the
+// lines below were copied.
+const introLines = 5
 
 // traceHeaders are written by delivery or by the mail client, never typed or
 // pasted as part of a letter.
@@ -151,6 +165,37 @@ func startsMessage(name string) bool {
 	return opensMessage(name)
 }
 
+// receivedAt is the time a "Received" line closes with.
+func receivedAt(value string) (time.Time, bool) {
+	at := strings.LastIndexByte(value, ';')
+	if at < 0 {
+		return time.Time{}, false
+	}
+	return parseDateFlexible(strings.TrimSpace(value[at+1:]))
+}
+
+// deliveryHops reports whether the block's first n lines, and the one after them,
+// are one delivery stack: "Received" lines, each written after the one below it
+// and soon after. A line copied into a letter has no such tie to what follows.
+func (r headerRun) deliveryHops(n int) bool {
+	if n >= len(r.order) || n >= len(r.received) {
+		return false
+	}
+	for k := 0; k <= n; k++ {
+		if r.order[k] != "received" {
+			return false
+		}
+	}
+	for k := 0; k < n; k++ {
+		later, ok := receivedAt(r.received[k])
+		earlier, ok2 := receivedAt(r.received[k+1])
+		if d := later.Sub(earlier); !ok || !ok2 || d < -hopClockSkew || d > hopLongest {
+			return false
+		}
+	}
+	return true
+}
+
 // stamped reports whether the block's first line is one a delivery wrote. Of the
 // names that start a message, "Received" is the one a letter may well end in; a
 // real one closes with a semicolon and the time.
@@ -158,19 +203,14 @@ func (r headerRun) stamped() bool {
 	if r.first != "received" {
 		return true
 	}
-	value := r.values["received"]
-	at := strings.LastIndexByte(value, ';')
-	if at < 0 {
-		return false
-	}
-	_, ok := parseDateFlexible(strings.TrimSpace(value[at+1:]))
+	_, ok := receivedAt(r.values["received"])
 	return ok
 }
 
 // onceHeaders appear at most once in a message. Two that differ in one block mean
 // the block holds lines from more than one place.
 var onceHeaders = map[string]bool{
-	"message-id": true, "date": true, "from": true, "sender": true, "reply-to": true,
+	"return-path": true, "message-id": true, "date": true, "from": true, "sender": true, "reply-to": true,
 	"to": true, "cc": true, "bcc": true, "subject": true, "in-reply-to": true,
 	"references": true, "mime-version": true, "content-type": true,
 	"content-transfer-encoding": true,
@@ -289,6 +329,8 @@ func splitLines(b []byte) []textLine {
 // headerRun is consecutive header and continuation lines.
 type headerRun struct {
 	first    string
+	order    []string // every header name as written, repeats included
+	received []string // every "Received" value, in order
 	names    map[string]bool
 	values   map[string]string // unfolded, first occurrence
 	conflict string            // a once-only header seen with two values
@@ -301,6 +343,9 @@ func readHeaderRun(lines []textLine, i int) headerRun {
 	keep := func() {
 		if name == "" {
 			return
+		}
+		if name == "received" {
+			run.received = append(run.received, value)
 		}
 		if !run.names[name] {
 			run.names[name] = true
@@ -319,6 +364,7 @@ func readHeaderRun(lines []textLine, i int) headerRun {
 			if run.first == "" {
 				run.first = name
 			}
+			run.order = append(run.order, name)
 			continue
 		}
 		if run.first != "" && len(t) > 0 && (t[0] == ' ' || t[0] == '\t') {
@@ -341,6 +387,52 @@ func (r headerRun) trace() bool {
 	return false
 }
 
+// copiedIntro returns a line shortly above line i, and after the message that
+// starts at byte from, that suggests the block at i begins with a copied line:
+// one that talks of headers, or the line just above ending in a colon.
+func copiedIntro(lines []textLine, i, from int) string {
+	seen := 0
+	for j := i - 1; j >= 0 && lines[j].start >= from && seen < introLines; j-- {
+		t := strings.TrimSpace(string(lines[j].text))
+		if t == "" {
+			continue
+		}
+		if headerTalkRe.MatchString(t) || seen == 0 && strings.HasSuffix(t, ":") && !headerLineRe.MatchString(t) {
+			return t
+		}
+		seen++
+	}
+	return ""
+}
+
+// shape is the two header names a block shows from position i.
+func shape(order []string, i int) string {
+	return strings.Join(order[i:min(i+2, len(order))], " ")
+}
+
+// joinedLead looks for lines at the top of a block that the folder's other
+// messages say are not part of it: without them the block begins the way more of
+// the others do than it does with them. It returns how many such lines there are.
+func joinedLead(blocks []headerRun, n int) int {
+	others := func(s string) int {
+		count := 0
+		for i, block := range blocks {
+			if i != n && shape(block.order, 0) == s {
+				count++
+			}
+		}
+		return count
+	}
+	order := blocks[n].order
+	own := others(shape(order, 0))
+	for j := 1; j+1 < len(order); j++ {
+		if startsMessage(order[j]) && others(shape(order, j)) > own && !blocks[n].deliveryHops(j) {
+			return j
+		}
+	}
+	return 0
+}
+
 // planRecovery finds where each message of an unseparated stretch starts.
 func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 	plan := recoveryPlan{stretch: stretch, eol: "\n"}
@@ -354,7 +446,9 @@ func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 
 	var (
 		starts       []int
-		open         string // closing delimiter of the current message's multipart
+		blocks       []headerRun // the header block of each start
+		toCompare    []int       // starts that follow text and passed so far
+		open         string      // closing delimiter of the current message's multipart
 		openAt       int
 		embeddedBody = -1 // line where a message/* message's body starts
 		lastText     string
@@ -385,6 +479,10 @@ func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 				plan.kept = append(plan.kept, keptBlock{Offset: line.start, Subject: subject})
 			}
 		case strong:
+			previous := 0
+			if len(starts) > 0 {
+				previous = starts[len(starts)-1]
+			}
 			blankBefore := i == 0 || len(bytes.TrimSpace(lines[i-1].text)) == 0
 			// With nothing but blank lines above there is no message to take
 			// a line from.
@@ -400,10 +498,15 @@ func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 				problem(line.start, "a line starting %q may be the end of the message before, not the first header of this one", run.first+":")
 			case quoteIntroRe.MatchString(lastText):
 				problem(line.start, "these headers may be a copy quoted inside the message before (it follows %q)", truncate(lastText, 60))
+			case afterText && copiedIntro(lines, i, previous) != "":
+				problem(line.start, "the message before may end in a header it copied (near %q), so this one may start later", truncate(copiedIntro(lines, i, previous), 60))
 			case run.end < len(lines) && len(lines[run.end].text) > 0:
 				problem(line.start, "the header block does not end in a blank line")
+			case afterText:
+				toCompare = append(toCompare, len(starts))
 			}
 			starts = append(starts, line.start)
+			blocks = append(blocks, run)
 			embeddedBody = -1
 			mediaType, params, err := mime.ParseMediaType(run.values["content-type"])
 			if err == nil && strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
@@ -427,6 +530,11 @@ func planRecovery(stretch []byte, fallback time.Time) recoveryPlan {
 	}
 	if open != "" {
 		problem(openAt, "this message opens a MIME part that never closes, so where it ends is unknown")
+	}
+	for _, n := range toCompare {
+		if j := joinedLead(blocks, n); j > 0 {
+			problem(starts[n], "the first %d header line(s) may be the end of the message before: more messages here begin like the %q that follows", j, blocks[n].order[j]+":")
+		}
 	}
 	if len(starts) == 0 {
 		return plan

@@ -82,11 +82,18 @@ It changes nothing when:
   line reads like a header (`Subject: update`) directly above the next message. After other text,
   a message is taken to start only at a line that programs write first, such as `Received:` with
   its time stamp, `Return-Path:`, `Message-ID:` or `MIME-Version:`;
+- a letter may end in a header it copied, as a report about mail trouble does: the lines just
+  above talk of headers or end in a colon, or more messages in the folder begin the way the block
+  does without its first line than with it;
 - a mail client is running for the profile, holds the profile lock, or has the folder open;
 - the backup or a proof fails, or the folder changes during the run.
 
 A partial message at the very start of the file is left where it is, and `tb` keeps reporting
 it. `--apply` works on Linux only; the report works everywhere.
+
+With the separator lines gone, a header copied onto the last line of a letter can look exactly
+like the first header of the next message. If nothing around it gives it away, that line is
+listed with the next message. No byte is lost, and the backup holds the folder as it was.
 
 The client's own index does not list the recovered messages, and compacting the folder could
 drop them, so keep the backup. On a local folder, **Repair Folder** then rebuilds the index from

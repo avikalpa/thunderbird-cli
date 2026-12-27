@@ -281,6 +281,20 @@ func TestRecoverReachesAnUnlistedDottedFolder(t *testing.T) {
 	}
 }
 
+const copiedReceived = "Received: from relay.example.test by edge.example.test; Mon, 2 Nov 2026 08:00:00 +0000"
+
+// Words about headers, or a second delivery line, are only a doubt where they
+// could have moved a boundary: inside a letter, or at the top of each message.
+func TestRecoverIsNotPutOffByHeaderTalkInsideALetter(t *testing.T) {
+	talk := "About the headers:\r\n\r\n" + copiedReceived + "\r\n\r\nas you see.\r\n1\r\n2\r\n3\r\n4\r\nbye\r\n"
+	hops := "Received: from a.example.test by b.example.test; Mon, 2 Nov 2026 09:00:07 +0000\r\n" + lostMail("hops", "Two hops", "x\r\n")
+	fx := recoverFixture(t, lostMail("one", "First", talk), lostMail("two", "Second", "x\r\n"), hops, keptMail())
+	rep, err := fx.recover(t, recoverRequest{Apply: true})
+	if err != nil || subjects(rep) != "First|Second|Two hops" {
+		t.Fatalf("%v: %+v", err, rep)
+	}
+}
+
 func TestRecoverRefusesWhenABoundaryIsInDoubt(t *testing.T) {
 	first := lostMail("one", "First", "hello\r\n")
 	cases := map[string]struct {
@@ -332,6 +346,42 @@ func TestRecoverRefusesWhenABoundaryIsInDoubt(t *testing.T) {
 		"letter ends in a name the next message lacks": {
 			[]string{lostMail("one", "First", "hello\r\n\r\nCc: the whole office"), lostMail("two", "Second", "x\r\n")},
 			`a line starting "cc:" may be the end`,
+		},
+		// A letter about mail trouble that ends in a header it copied: the
+		// words before it give it away.
+		"copied return path": {
+			[]string{lostMail("one", "SPF trouble", "This is the envelope sender of the failing message:\r\n\r\nReturn-Path: <bounce@first.example.test>"), lostMail("two", "Second", "x\r\n")},
+			`two different "return-path:"`,
+		},
+		"copied received line": {
+			[]string{lostMail("one", "Delivery trouble", "This is the header copied from the log:\r\n\r\n"+copiedReceived), lostMail("two", "Second", "x\r\n")},
+			"end in a header it copied",
+		},
+		"copied MIME line": {
+			[]string{lostMail("one", "Delivery trouble", "This is the header copied from the log:\r\n\r\nMIME-Version: 1.0"), lostMail("two", "Second", "x\r\n")},
+			"end in a header it copied",
+		},
+		"copied line after a colon": {
+			[]string{lostMail("one", "Trouble", "Here is what I saw:\r\n\r\n"+copiedReceived), lostMail("two", "Second", "x\r\n")},
+			"end in a header it copied",
+		},
+		// The same with nothing said about it: the other messages show where
+		// one begins.
+		"unannounced received line": {
+			[]string{lostMail("one", "First", "hello\r\n\r\n"+copiedReceived), lostMail("two", "Second", "x\r\n")},
+			`first 1 header line(s) may be the end`,
+		},
+		"unannounced return path with the same address": {
+			[]string{lostMail("one", "First", "hello\r\n\r\nReturn-Path: <office@school.example>"), lostMail("two", "Second", "x\r\n")},
+			`first 1 header line(s) may be the end`,
+		},
+		"two unannounced received lines": {
+			[]string{lostMail("one", "First", "hello\r\n\r\n"+copiedReceived+"\r\n"+copiedReceived), lostMail("two", "Second", "x\r\n")},
+			`first 2 header line(s) may be the end`,
+		},
+		"two letters end the same way": {
+			[]string{lostMail("one", "First", "hello\r\n\r\n"+copiedReceived), lostMail("two", "Second", "x\r\n\r\n"+copiedReceived), lostMail("three", "Third", "x\r\n"), lostMail("four", "Fourth", "x\r\n")},
+			`first 1 header line(s) may be the end`,
 		},
 		"letter ends in the word received": {
 			[]string{lostMail("one", "First", "hello\r\n\r\nReceived: two forms; one receipt"), lostMail("two", "Second", "x\r\n")},
