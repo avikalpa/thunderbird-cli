@@ -16,7 +16,9 @@ This file is the second product surface after the README. It should tell a serio
   (`X-Mozilla-Status` bit `0x8`, not yet compacted), `tb read` still prefers
   any live copy; if none exists, `--message-id`, `--query`, and `--thread`
   print the stored record labelled as deleted and not yet compacted instead of
-  omitting it or falling back to index text.
+  omitting it or falling back to index text. A `--query` with `--limit` above 1
+  lists live matches first and then, within the limit, deleted messages that
+  have no live copy.
 
   ```bash
   tb read --message-id '<message-id-from-the-results>'

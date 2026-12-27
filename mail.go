@@ -3493,6 +3493,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 	var skips skipTracker
 	var seed *threadMessage
 	var expungedMatches []threadMessage
+	liveCopies := map[string]bool{}
 	var movedNote string
 	// A thread starts from one match; --limit then bounds the thread.
 	enough := func() bool {
@@ -3525,6 +3526,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 					expungedMatches = append(expungedMatches, threadMessage{summary: summary, body: bodyText, expunged: true})
 					return true
 				}
+				liveCopies[copyKey(summary, bodyText)] = true
 				if onMatch != nil {
 					onMatch(target.Name, opened)
 					onMatch = nil
@@ -3595,21 +3597,25 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		}
 	}
 
-	if count == 0 && seed == nil && len(expungedMatches) > 0 {
-		if thread {
-			seed = &expungedMatches[0]
-		} else {
-			toPrint := expungedMatches
-			if limit > 0 && len(toPrint) > limit {
-				toPrint = toPrint[:limit]
-			}
-			for _, m := range toPrint {
-				count++
-				fmt.Println(deletedInFileNote(m.summary.Folder, useIndex && plan.statesOK && query == "", len(plan.changed), plan.skipped))
-				printFullMessage(m.summary, m.body)
-				fmt.Println(strings.Repeat("-", 80))
-			}
+	// A deleted record is shown only when no live copy of that message matched;
+	// a live match of another message does not hide it.
+	for _, m := range expungedMatches {
+		if liveCopies[copyKey(m.summary, m.body)] {
+			continue
 		}
+		if thread {
+			if seed == nil {
+				seed = &m
+			}
+			break
+		}
+		if limit > 0 && count >= limit {
+			break
+		}
+		count++
+		fmt.Println(deletedInFileNote(m.summary.Folder, useIndex && plan.statesOK && query == "", len(plan.changed), plan.skipped))
+		printFullMessage(m.summary, m.body)
+		fmt.Println(strings.Repeat("-", 80))
 	}
 
 	var found conversation
@@ -3633,6 +3639,16 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		printThread(found, seed.summary.MessageID, limit, profileName)
 	}
 	return nil
+}
+
+// copyKey identifies one message across the folders that hold a copy of it. The
+// stand-in ID of a message without a Message-ID includes the folder name, so
+// such a message is compared by what it says instead.
+func copyKey(m MailSummary, body string) string {
+	if !isSyntheticMessageID(m.MessageID) {
+		return strings.TrimSpace(m.MessageID)
+	}
+	return strings.Join([]string{m.Date, m.From, m.To, m.Cc, m.Subject, body}, "\x00")
 }
 
 // readThreadLimit bounds `tb read --thread` when --limit is not given. A real

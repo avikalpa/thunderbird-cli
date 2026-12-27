@@ -64,7 +64,9 @@ unchanged ones. If a changed folder now holds a live copy of the message, `tb re
 naming both folders and how many folders were skipped. If no live copy exists but a folder file
 still holds a record marked deleted and not yet compacted (`X-Mozilla-Status` bit `0x8`),
 `tb read` prints that stored message labelled as deleted and not yet compacted (for
-`--message-id`, `--query`, and `--thread`). Otherwise it prints the headers and the
+`--message-id`, `--query`, and `--thread`). This is decided per message: with `--query` and a
+`--limit` above 1, live matches come first and deleted messages with no live copy fill the rest of
+the limit. When no folder file holds the message at all, it prints the headers and the
 index's lower-cased search text under `message no longer in mailbox; indexed text follows` along
 with the folder counts (noting when unchanged skipped folders were not checked, because another
 copy in a skipped folder would not be seen). That text helps you see what the message said, but it is not the stored

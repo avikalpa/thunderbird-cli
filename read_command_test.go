@@ -530,3 +530,52 @@ func TestExpungedEarlierMessageIncludedInThread(t *testing.T) {
 		t.Fatalf("thread read fell back to scanning every folder in scope:\n%s", out)
 	}
 }
+
+func markDeleted(raw string) string {
+	return strings.Replace(raw, "Subject:", "X-Mozilla-Status: 0008\r\nSubject:", 1)
+}
+
+func withoutMessageID(t *testing.T, raw string) string {
+	t.Helper()
+	start := strings.Index(raw, "Message-ID:")
+	if start < 0 {
+		t.Fatalf("fixture has no Message-ID header:\n%s", raw)
+	}
+	end := start + strings.Index(raw[start:], "\n") + 1
+	return raw[:start] + raw[end:]
+}
+
+// A live match must not hide a different message that only survives as a
+// deleted record, while a moved message is still shown once, from its live copy.
+func TestQueryShowsDeletedMessagesBesideLiveMatches(t *testing.T) {
+	fx := newShellFixture(t)
+	archive := filepath.Join(filepath.Dir(fx.inbox), "Archive")
+	deleted := rawMessage("mixed-deleted", "Deleted notice", "SharedToken deleted body.\r\n\r\n")
+	live := rawMessage("mixed-live", "Live notice", "SharedToken live body.\r\n\r\n")
+	moved := rawMessage("mixed-moved", "Moved notice", "SharedToken moved body.\r\n\r\n")
+	bare := withoutMessageID(t, rawMessage("mixed-bare", "Bare notice", "SharedToken bare body.\r\n\r\n"))
+	rewrite(t, fx.inbox, markDeleted(deleted)+markDeleted(moved)+markDeleted(bare)+live)
+	rewrite(t, archive, moved+bare)
+
+	read := "tb read --folder 'mail.example-1.test' --query 'SharedToken' --profile 'watch-profile'"
+	const label = "is marked deleted in"
+
+	out := fx.sh(t, read+" --limit 10")
+	for _, body := range []string{"deleted body.", "live body.", "moved body.", "bare body."} {
+		if got := strings.Count(out, "SharedToken "+body); got != 1 {
+			t.Fatalf("%q printed %d times, want once:\n%s", body, got, out)
+		}
+	}
+	if got := strings.Count(out, label); got != 1 {
+		t.Fatalf("%d deletion notes, want one for the deleted message:\n%s", got, out)
+	}
+	if strings.Index(out, "deleted body.") < strings.Index(out, label) {
+		t.Fatalf("deleted message is printed without its note:\n%s", out)
+	}
+
+	// Live matches take the limit first: three fill it, so nothing deleted shows.
+	out = fx.sh(t, read+" --limit 3")
+	if strings.Contains(out, label) || strings.Contains(out, "deleted body.") {
+		t.Fatalf("deleted message printed past the limit:\n%s", out)
+	}
+}
