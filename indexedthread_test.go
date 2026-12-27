@@ -152,6 +152,21 @@ func TestThreadReadListsSameSubjectApart(t *testing.T) {
 	}
 }
 
+// The index cannot be asked for a subject without a word in it. Asking with
+// nothing to match would list every message it holds.
+func TestThreadReadDoesNotAskTheIndexForAWordlessSubject(t *testing.T) {
+	fx := newShellFixture(t)
+	writeMbox(t, fx.inbox, scanMessage("q1", "clerk@office.example", "- ???", scanDay, "", "text of q1"))
+	fx.ingest(t)
+	ids, out, info := fx.readBoth(t, "q1")
+	if !slices.Equal(ids, []string{"q1"}) {
+		t.Fatalf("got %v\n%s%s", ids, out, info)
+	}
+	if !strings.Contains(out, "no word the search index can look up") || !strings.Contains(out, elsewhere) {
+		t.Fatalf("the index was asked:\n%s%s", out, info)
+	}
+}
+
 // splitMbox has to cut where the mbox reader cuts, however the file arrives.
 func TestSplitMboxMatchesTheMboxReader(t *testing.T) {
 	long := strings.Repeat("x", 3*mboxBufferSize)
@@ -235,5 +250,9 @@ func TestThreadReadNamesAFolderItCouldNotRead(t *testing.T) {
 	ids, out, info := fx.readBoth(t, "m2")
 	if !slices.Equal(ids, []string{"m1", "m2"}) || !strings.HasPrefix(out, "WARNING: could not read ImapMail/mail.example.test/INBOX") {
 		t.Fatalf("got %v\n%s%s", ids, out, info)
+	}
+	// It was also written after indexing, but it was not read for that.
+	if strings.Contains(info, "changed since indexing") {
+		t.Fatalf("an unreadable folder is reported as changed:\n%s", info)
 	}
 }

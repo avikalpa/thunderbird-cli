@@ -29,8 +29,8 @@ type folderPlan struct {
 	// listed holds the Message-IDs the index places in those folders. Each one
 	// has to turn up there, or the index is wrong about something.
 	listed map[string]bool
-	// changed counts the folders opened because they changed after indexing.
-	changed int
+	// changed names the folders opened because they changed after indexing.
+	changed map[string]bool
 	// distrust says why the index cannot choose the folders.
 	distrust string
 }
@@ -39,6 +39,12 @@ type folderPlan struct {
 func planThread(profile Profile, boxes []Mailbox, seed MailSummary) folderPlan {
 	no := func(format string, args ...any) folderPlan {
 		return folderPlan{distrust: fmt.Sprintf(format, args...)}
+	}
+	subject := normalizeSubject(seed.Subject)
+	words := subjectExpression(subject)
+	// A search with nothing to match lists every message the index holds.
+	if words == "" {
+		return no("the subject has no word the search index can look up")
 	}
 	store, err := openStore()
 	if err != nil {
@@ -61,8 +67,7 @@ func planThread(profile Profile, boxes []Mailbox, seed MailSummary) folderPlan {
 	if len(stale) == len(boxes) {
 		return no("the search index is out of date for every folder being read")
 	}
-	subject := normalizeSubject(seed.Subject)
-	rows, err := store.Search(ctx, queryOptions{profile: profile.Name, ftsExpr: subjectExpression(subject)})
+	rows, err := store.Search(ctx, queryOptions{profile: profile.Name, ftsExpr: words})
 	if err != nil {
 		return no("the search index could not be searched (%v)", err)
 	}
@@ -75,7 +80,7 @@ func planThread(profile Profile, boxes []Mailbox, seed MailSummary) folderPlan {
 	for _, b := range boxes {
 		inScope[b.Name] = true
 	}
-	plan := folderPlan{listed: map[string]bool{}, changed: len(changed)}
+	plan := folderPlan{listed: map[string]bool{}, changed: changed}
 	holds := map[string]bool{}
 	seedListed := false
 	for _, m := range rows {
@@ -188,9 +193,14 @@ func readConversation(profile Profile, boxes []Mailbox, seed threadMessage, acco
 			}
 			delete(plan.listed, bareMessageID(seed.summary.MessageID))
 			if len(plan.listed) == 0 {
+				// A folder that could not be read was not opened for having
+				// changed; the warning about it says what happened.
+				for _, name := range out.unread {
+					delete(plan.changed, name)
+				}
 				note := fmt.Sprintf("info: conversation read from %d of %d folder(s), chosen by the search index", len(plan.open), len(boxes))
-				if plan.changed > 0 {
-					note += fmt.Sprintf("; %d of them changed since indexing", plan.changed)
+				if len(plan.changed) > 0 {
+					note += fmt.Sprintf("; %d of them changed since indexing", len(plan.changed))
 				}
 				log.Print(note)
 				break
