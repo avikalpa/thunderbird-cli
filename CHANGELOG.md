@@ -6,6 +6,22 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **`tb read --thread` prints the conversation, not one message of it.**
+  `--limit` defaults to 1, so asking for a thread printed its oldest message
+  alone; with a larger limit the newest ones were cut, without a word; and
+  messages stored before the one that matched were never read. It now collects
+  the whole conversation from the folders being read, prints up to 50 messages
+  (`--limit 0` for all), and when it has to cut keeps the matching message and
+  the newest ones and says how many it left out.
+
+  ```bash
+  tb read --message-id '<id>' --thread
+  ```
+
+- **`tb mail quota --breakdown` no longer looks hung.** The quota and mailbox
+  sizes are printed as soon as they are known and progress goes to stderr
+  folder by folder, so a run that is interrupted still shows how full the
+  account is.
 - **A sync that loses downloaded mail now says so.** A mail client can delete or
   truncate the mailboxes it downloaded and still exit cleanly, and every search
   after that answers from what is left. `tb` now records each mailbox and its

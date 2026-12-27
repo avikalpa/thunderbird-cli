@@ -28,6 +28,9 @@ type quotaFakeIMAP struct {
 	ids map[string][]string
 	// dropFetches is how many FETCH commands still end in a lost connection.
 	dropFetches int
+	// onBreakdownFetch, when set, runs before the server answers a FETCH that
+	// asks for envelopes; it can stall the breakdown.
+	onBreakdownFetch func()
 
 	mu       sync.Mutex
 	commands []string
@@ -114,6 +117,9 @@ func (f *quotaFakeIMAP) serve(conn net.Conn) {
 				return
 			}
 			set, items, _ := strings.Cut(rest, " ")
+			if f.onBreakdownFetch != nil && strings.Contains(items, "ENVELOPE") {
+				f.onBreakdownFetch()
+			}
 			first, last, ranged := strings.Cut(set, ":")
 			from, _ := strconv.Atoi(first)
 			to := from

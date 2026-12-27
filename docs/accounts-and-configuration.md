@@ -49,7 +49,11 @@ mailboxes; `tb` cannot see what that part consists of. Some servers report no qu
 the report says so. `--breakdown` adds senders, years received, attachment types and the largest
 messages. It reads the headers and structure of every message, so it is much slower than the
 plain report: about a minute for ten thousand messages on a quick server, and well over twenty
-minutes for fifty thousand on a slow one. It prints an account only once that account is done.
+minutes for fifty thousand on a slow one. The quota is printed as
+soon as the server answers and each mailbox size as it is known, and `--breakdown` reports on
+stderr which folder it has reached, so an interrupted run still shows how full the account is.
+Accounts are read one after another. With `--json` the document is written at the end; before a
+breakdown the same headline figures also go to stderr.
 
 The command only reads. It opens mailboxes with `EXAMINE`, so it deletes, moves and marks
 nothing. It exits 1 if an account could not be reached or signed in to, and 3 if a figure is
