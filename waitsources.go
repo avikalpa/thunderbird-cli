@@ -341,11 +341,34 @@ func (a *App) localWaitRound(ctx context.Context, profile Profile, acctScope acc
 		return
 	}
 
-	names := make([]string, len(inScope))
-	for i, b := range inScope {
-		names[i] = b.Name
+	// A folder whose bodies are not on disk was not searched, whatever the
+	// index says, and one with nothing on disk is not even a mailbox file.
+	scan, err := scanOfflineFolders(profile, acctScope)
+	if err != nil {
+		r.sourceFailed(fmt.Errorf("check message bodies: %w", err))
+		return
+	}
+	bodiless := map[string]headersOnlyFolder{}
+	for _, g := range scan.Gaps {
+		if !g.Accepted && strings.Contains(strings.ToLower(g.Folder), strings.ToLower(opts.Folder)) {
+			bodiless[g.Folder] = g
+		}
+	}
+	names := make([]string, 0, len(inScope)+len(bodiless))
+	listed := map[string]bool{}
+	for _, b := range inScope {
+		names = append(names, b.Name)
+		listed[b.Name] = true
+	}
+	for _, g := range scan.Gaps {
+		if _, ok := bodiless[g.Folder]; ok && !listed[g.Folder] {
+			names = append(names, g.Folder)
+		}
 	}
 	r.folders(names)
+	for name, g := range bodiless {
+		r.folderFailed(name, fmt.Errorf("%s; run `tb mail offline`", g))
+	}
 	accepted := acceptedUnreadable()
 	var indexed []string
 	for _, b := range inScope {
@@ -353,6 +376,8 @@ func (a *App) localWaitRound(ctx context.Context, profile Profile, acctScope acc
 		stored := after[key]
 		fi, err := os.Stat(b.Path)
 		switch damage := fingerprintDamage(stored); {
+		case bodiless[b.Name].Folder != "":
+			// Already reported; it must not count as searched.
 		case err != nil:
 			r.folderFailed(b.Name, err)
 		// A folder written to while it was being read is caught next round.

@@ -91,7 +91,7 @@ func TestMessageJSONCarriesUntruncatedIdentityAndNextCommand(t *testing.T) {
 		When:      time.Date(2026, 7, 23, 11, 7, 51, 0, time.UTC),
 		Date:      "2026-07-23 16:37",
 	}
-	j := toMessageJSON(m)
+	j := toMessageJSON(m, "")
 	if j.MessageID != longID {
 		t.Fatalf("Message-ID altered: %q", j.MessageID)
 	}

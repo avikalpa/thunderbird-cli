@@ -135,3 +135,20 @@ func containsString(haystack []string, want string) bool {
 	}
 	return false
 }
+
+func TestCmdlineIsMailClientJudgesTheProgramNotItsArguments(t *testing.T) {
+	t.Parallel()
+
+	for cmdline, want := range map[string]bool{
+		"/usr/local/bin/betterbird\x00-mail\x00":                     true,
+		"/usr/lib/thunderbird/thunderbird-bin\x00":                   true,
+		"/bin/bash\x00-c\x00ls ~/.thunderbird\x00":                   false,
+		"/tmp/go-build/thunderbird-cli.test\x00-test.run=X\x00":      false,
+		"/usr/bin/xvfb-run\x00-a\x00betterbird\x00-profile\x00p\x00": false,
+		"": false,
+	} {
+		if got := cmdlineIsMailClient(cmdline); got != want {
+			t.Errorf("cmdlineIsMailClient(%q) = %v, want %v", cmdline, got, want)
+		}
+	}
+}

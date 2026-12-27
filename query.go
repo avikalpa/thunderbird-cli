@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/mail"
 	"os"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,7 +56,7 @@ type queryRequest struct {
 func (a *App) agentQuery(req queryRequest) error {
 	query, profileName := req.Query, req.Profile
 	limit, since, till := req.Limit, req.Since, req.Till
-	asJSON, noRefresh := req.JSON, req.NoRefresh
+	noRefresh := req.NoRefresh
 	profile, err := a.resolveProfile(profileName)
 	if err != nil {
 		return err
@@ -139,6 +141,9 @@ func (a *App) agentQuery(req queryRequest) error {
 		cov.Reasons = append(cov.Reasons, "the local mail store is not known to be in step with the server ("+cov.ServerSync+")")
 	}
 
+	// Downloaded mail that has gone missing is a hole in any answer.
+	cov.addStoreLosses(a.storeLossesFor(profile, acctScope, !noRefresh))
+
 	count, _ := store.CountMessages(ctx, profile.Name)
 	if count == 0 {
 		// A direct scan reads every folder in scope, so its coverage is complete
@@ -150,7 +155,8 @@ func (a *App) agentQuery(req queryRequest) error {
 		// cannot vouch for an empty answer.
 		cov.Reasons = append(cov.Reasons, "cache empty: the direct file scan cannot see encoded headers or bodies; run `tb mail fetch` to build the index")
 		cov.State = coverageUnverified
-		return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
+		cov.checkBodies(profile, acctScope, offlineCommand(profileName, req.Account))
+		return a.queryDirect(profile, acctScope, req, notes, cov)
 	}
 
 	// Local side: bring the index up to the mailbox files before trusting it.
@@ -211,6 +217,7 @@ func (a *App) agentQuery(req queryRequest) error {
 		cov.State = coverageUnverified
 	}
 	cov.addUnreadable(unreadable)
+	cov.checkBodies(profile, acctScope, offlineCommand(profileName, req.Account))
 
 	base := queryOptions{
 		folderPrefixes: acctScope.RelDirs,
@@ -262,7 +269,9 @@ func (a *App) agentQuery(req queryRequest) error {
 		found, sErr := store.Search(ctx, o)
 		if sErr != nil {
 			notes = append(notes, fmt.Sprintf("store search failed (%v); scanned mailbox files directly", sErr))
-			return a.queryDirect(profile, query, acctScope, limit, since, till, asJSON, notes, cov, req.Recipient)
+			cov.State = coverageUnverified
+			cov.Reasons = append(cov.Reasons, "the index search failed, and the direct file scan cannot see encoded headers or bodies")
+			return a.queryDirect(profile, acctScope, req, notes, cov)
 		}
 		if len(found) > 0 {
 			hits = found
@@ -320,6 +329,13 @@ type queryExtras struct {
 	coverage      coverageJSON
 	outside       []MailSummary
 	otherAccounts []MailSummary
+	// readProfile is the --profile value the printed read commands carry.
+	readProfile string
+	// scanned holds the folders read when the hits came from the mail files
+	// and not from the index.
+	scanned []Mailbox
+	// sameSubject holds what shares a thread's subject but not the thread.
+	sameSubject []MailSummary
 }
 
 // finishQuery applies ranking, thread expansion and body hydration, then emits.
@@ -343,18 +359,57 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 		sortHits(hits, req.Query)
 	}
 
+	threaded := false
 	if req.Thread && len(hits) > 0 {
-		expanded, tErr := a.expandThread(profile, hits[0])
-		if tErr == nil && len(expanded) > 1 {
+		expand := a.expandThread
+		if extra.scanned != nil {
+			// Nothing is in the index to expand from.
+			expand = a.expandThreadDirect
+		}
+		top := hits[0]
+		expanded, unlinked, tErr := expand(profile, top)
+		if len(expanded) > 1 {
+			threaded = true
 			hits = expanded
-			notes = append(notes, fmt.Sprintf("expanded the top hit into its %d-message thread", len(expanded)))
-		} else if tErr != nil {
-			notes = append(notes, fmt.Sprintf("thread expansion failed: %v", tErr))
+			note := fmt.Sprintf("expanded the top hit into its %d-message thread", len(expanded))
+			if set := narrowingFlags(req); set != "" {
+				note += "; " + set + " chose the top hit and do not narrow the thread"
+			}
+			notes = append(notes, note)
+			if req.Limit > 0 && len(hits) > req.Limit {
+				hits = cutThread(hits, top.MessageID, req.Limit)
+				notes = append(notes, fmt.Sprintf("--limit %d keeps the message that matched and the newest others of the thread, %d omitted; raise --limit to see them", req.Limit, len(expanded)-len(hits)))
+			}
+		} else if normalizeSubject(top.Subject) == "" {
+			notes = append(notes, "the top hit has no subject to search by, so its thread was not expanded")
+		} else if tErr == nil {
+			notes = append(notes, "no other message is linked to the top hit by reply headers, so these results are search matches, not one conversation")
+		}
+		// What is already listed as a result is not listed twice.
+		unlinked = slices.DeleteFunc(unlinked, func(m MailSummary) bool {
+			return slices.ContainsFunc(hits, func(h MailSummary) bool { return sameMessageID(h.MessageID, m.MessageID) })
+		})
+		if total := len(unlinked); total > 0 {
+			note := fmt.Sprintf("%d other message(s) share the subject, but no reply header links them to the thread; they are listed under same_subject, not as results", total)
+			if req.Limit > 0 && total > req.Limit {
+				unlinked = unlinked[total-req.Limit:]
+				note += fmt.Sprintf(" (the newest %d only)", req.Limit)
+			}
+			notes = append(notes, note)
+			extra.sameSubject = unlinked
+		}
+		if tErr != nil {
+			notes = append(notes, fmt.Sprintf("thread expansion failed or is incomplete: %v", tErr))
 		}
 	}
 
-	if req.Limit > 0 && len(hits) > req.Limit {
+	if !threaded && req.Limit > 0 && len(hits) > req.Limit {
 		hits = hits[:req.Limit]
+	}
+
+	// A thread is not filtered by the window in the first place.
+	if note := undatedNote(hits, req.Since, req.Till); note != "" && !threaded {
+		notes = append(notes, note)
 	}
 
 	if req.WithBody || req.Attach {
@@ -374,7 +429,10 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 	// Report the real folder count. The cache query is not folder-scoped, so
 	// reporting 0 here would understate the scope and make an empty result look
 	// like it had searched nothing.
-	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
+	if extra.scanned != nil {
+		scope.Folders = len(extra.scanned)
+		scope.FolderNames = folderNames(extra.scanned, 8)
+	} else if boxes, bErr := a.listMailboxes(profile); bErr == nil {
 		scope.Folders = len(boxes)
 	}
 	if !req.Since.IsZero() {
@@ -383,6 +441,7 @@ func (a *App) finishQuery(profile Profile, req queryRequest, hits []MailSummary,
 	if !req.Till.IsZero() {
 		scope.Till = req.Till.Format("2006-01-02 15:04")
 	}
+	extra.readProfile = a.profileSelector(profile)
 	return emitQueryResult(req.Query, hits, scope, notes, req.JSON, extra)
 }
 
@@ -413,29 +472,69 @@ func rankByImportance(hits []MailSummary, accounts map[string]bool) []MailSummar
 	return out
 }
 
-// queryDirect is the cold-cache path: scan the mailbox files themselves.
-func (a *App) queryDirect(profile Profile, query string, acctScope accountScope, limit int, since, till time.Time, asJSON bool, notes []string, cov coverageJSON, recipient string) error {
+// queryDirect answers from the mailbox files themselves, when the index is empty
+// or cannot be searched. A caller cannot tell which path ran, so every option of
+// the request applies here too: the filters in the scan, the rest in the
+// finishQuery both paths share.
+func (a *App) queryDirect(profile Profile, acctScope accountScope, req queryRequest, notes []string, cov coverageJSON) error {
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
 	}
 	boxes = boxesInScope(boxes, acctScope)
 	dirToAccount, _ := a.accountDirIndex(profile)
-	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, true)
+	// Ranking by importance has to see every match, not the newest few in each
+	// folder.
+	perFolder := req.Limit
+	if req.Important {
+		perFolder = 0
+	}
+	hits, err := directSearchMailboxesFiltered(profile.Name, boxes, dirToAccount, req.Query, req.Sender, req.Recipient, perFolder, req.Since, req.Till, true)
 	if err != nil {
 		return err
 	}
-	hits = demoteNoise(hits)
-	sortHits(hits, query)
-	if limit > 0 && len(hits) > limit {
-		hits = hits[:limit]
+	if boxes == nil {
+		boxes = []Mailbox{} // still a scan, of no folders
 	}
-	return emitQueryResult(query, hits, scopeJSON{
-		Profile:     profile.Name,
-		Account:     acctScope.Requested,
-		Folders:     len(boxes),
-		FolderNames: folderNames(boxes, 8),
-	}, notes, asJSON, queryExtras{coverage: cov})
+	return a.finishQuery(profile, req, hits, notes, "", "", queryExtras{coverage: cov, scanned: boxes})
+}
+
+// narrowingFlags names the options of a request that narrow which mail matches.
+func narrowingFlags(req queryRequest) string {
+	var set []string
+	for _, f := range []struct {
+		name string
+		on   bool
+	}{
+		{"--from", req.Sender != ""},
+		{"--to", req.Recipient != ""},
+		{"--account", req.Account != ""},
+		{"--since", !req.Since.IsZero()},
+		{"--till", !req.Till.IsZero()},
+	} {
+		if f.on {
+			set = append(set, f.name)
+		}
+	}
+	return strings.Join(set, "/")
+}
+
+// undatedNote says when a date window let through mail it could not place: a
+// message with no readable date is neither inside nor outside it.
+func undatedNote(hits []MailSummary, since, till time.Time) string {
+	if since.IsZero() && till.IsZero() {
+		return ""
+	}
+	n := 0
+	for _, h := range hits {
+		if h.When.IsZero() {
+			n++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of these result(s) have no readable date, so --since/--till was not applied to them", n)
 }
 
 // demoteNoise drops nothing but pushes trash/spam copies below real mail, so a
@@ -467,16 +566,19 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 			Query:    query,
 			Outcome:  outcome,
 			Count:    len(hits),
-			Messages: toMessagesJSON(hits),
+			Messages: toMessagesJSON(hits, extra.readProfile),
 			Scope:    scope,
 			Coverage: &cov,
 			Notes:    notes,
 		}
 		if len(extra.outside) > 0 {
-			res.OutsideWindow = toMessagesJSON(extra.outside)
+			res.OutsideWindow = toMessagesJSON(extra.outside, extra.readProfile)
 		}
 		if len(extra.otherAccounts) > 0 {
-			res.OtherAccounts = toMessagesJSON(extra.otherAccounts)
+			res.OtherAccounts = toMessagesJSON(extra.otherAccounts, extra.readProfile)
+		}
+		if len(extra.sameSubject) > 0 {
+			res.SameSubject = toMessagesJSON(extra.sameSubject, extra.readProfile)
 		}
 		emitErr = emitJSON(res)
 	} else {
@@ -488,12 +590,22 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 			emitErr = printSortedHits(hits, 0, true)
 			if cov.State != coverageVerified {
 				fmt.Printf("\nWARNING: coverage %s: %s. Other matching mail may exist.\n", cov.State, strings.Join(cov.Reasons, "; "))
+				if cov.Next != "" {
+					fmt.Printf("Next: %s\n", cov.Next)
+				}
 			}
 		case outcome == outcomeUnverified:
 			fmt.Printf("NO MATCH, BUT COVERAGE IS UNVERIFIED for %q in profile %s: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
-			fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+			if cov.Next == "" || len(cov.Reasons) > 1 {
+				fmt.Println("Do not treat this as \"the mail is not there\". Re-run without --no-refresh, or run `tb mail fetch` first.")
+			} else {
+				fmt.Println("Do not treat this as \"the mail is not there\".")
+			}
+			if cov.Next != "" {
+				fmt.Printf("Next: %s\n", cov.Next)
+			}
 		case cov.State == coveragePartial:
-			fmt.Printf("No matches for %q in profile %s in the mail tb could read. Not covered, and accepted by TB_ACCEPT_UNREADABLE: %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
+			fmt.Printf("No matches for %q in profile %s in the mail tb could read. Not covered, and accepted by name (TB_ACCEPT_UNREADABLE, TB_ACCEPT_HEADERS_ONLY): %s.\n", query, scope.Profile, strings.Join(cov.Reasons, "; "))
 		default:
 			fmt.Printf("No matches for %q in profile %s (coverage verified: %d/%d folders indexed current, %s).\n", query, scope.Profile, cov.FoldersCurrent, cov.Folders, cov.ServerSync)
 			fmt.Println("Nothing was filtered out by folder: q searches every folder in scope, including Junk and Trash.")
@@ -501,6 +613,10 @@ func emitQueryResult(query string, hits []MailSummary, scope scopeJSON, notes []
 		if len(hits) == 0 && len(extra.otherAccounts) > 0 {
 			fmt.Println("\nMatching mail indexed under OTHER accounts (NOT results):")
 			_ = printSortedHits(extra.otherAccounts, 0, true)
+		}
+		if len(extra.sameSubject) > 0 {
+			fmt.Println("\nSame subject, NOT linked to the thread by reply headers (NOT results):")
+			_ = printSortedHits(extra.sameSubject, 0, true)
 		}
 		if len(hits) == 0 && len(extra.outside) > 0 {
 			fmt.Println("\nOutside the requested date window (NOT results):")
@@ -599,6 +715,7 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 			}
 			if wantBody {
 				hits[idx].Body = truncate(strings.TrimSpace(body), maxChars)
+				hits[idx].BodyMissing = summary.BodyMissing
 			}
 			if wantAttachments {
 				if parsed, pErr := mail.ReadMessage(bytes.NewReader(raw)); pErr == nil {
@@ -606,10 +723,20 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 					hits[idx].Attachments = listAttachments(parsed.Header, partBody)
 				}
 			}
+			delete(ids, strings.TrimSpace(summary.MessageID))
 			remaining--
 		}
 		missing += remaining
 		_ = f.Close()
+	}
+	if wantBody {
+		// Whatever is still wanted was not read from its folder: say so on the
+		// message itself rather than leaving the body silently absent.
+		for _, ids := range want {
+			for _, idx := range ids {
+				hits[idx].BodyMissing = bodyNotOnDisk
+			}
+		}
 	}
 	if missing > 0 {
 		return fmt.Errorf("%d message(s) could not be read from disk", missing)
@@ -617,19 +744,21 @@ func (a *App) hydrateMessages(profile Profile, hits []MailSummary, maxChars int,
 	return nil
 }
 
-// expandThread returns every message sharing the seed's normalised subject,
-// oldest first — the shape you want when someone "replied back" and the whole
-// exchange matters, not just the newest line.
-func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, error) {
+// expandThread returns the conversation seed belongs to, oldest first — the
+// shape you want when someone "replied back" and the whole exchange matters, not
+// just the newest line. Candidates are the messages sharing its normalised
+// subject; reply headers decide which of them are in the conversation, and the
+// rest are returned apart.
+func (a *App) expandThread(profile Profile, seed MailSummary) (thread, unlinked []MailSummary, err error) {
 	store, err := openStore()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer store.Close()
 
 	subject := normalizeSubject(seed.Subject)
 	if strings.TrimSpace(subject) == "" {
-		return []MailSummary{seed}, nil
+		return []MailSummary{seed}, nil, nil
 	}
 	candidates, err := store.Search(context.Background(), queryOptions{
 		ftsExpr: ftsExpression(subject, "AND", false),
@@ -637,26 +766,134 @@ func (a *App) expandThread(profile Profile, seed MailSummary) ([]MailSummary, er
 		limit:   0,
 	})
 	if err != nil {
-		return nil, err
+		return a.expandThreadDirect(profile, seed)
 	}
-	var thread []MailSummary
-	seen := map[string]bool{}
-	for _, c := range candidates {
-		if normalizeSubject(c.Subject) != subject {
-			continue
+	thread, unlinked = threadOf(seed, candidates)
+	return thread, unlinked, nil
+}
+
+// expandThreadDirect is expandThread over the mail files. Like it, it covers the
+// whole profile. With an error, the thread holds what could be read.
+func (a *App) expandThreadDirect(profile Profile, seed MailSummary) (thread, unlinked []MailSummary, err error) {
+	subject := normalizeSubject(seed.Subject)
+	if strings.TrimSpace(subject) == "" {
+		return []MailSummary{seed}, nil, nil
+	}
+	boxes, err := a.listMailboxes(profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	dirToAccount, _ := a.accountDirIndex(profile)
+	var candidates []MailSummary
+	var unread []string
+	for _, box := range boxes {
+		account := accountForPath(box.Path, dirToAccount)
+		msgs, _, err := searchMailbox(box, func(string) bool { return true }, 0, time.Time{}, time.Time{}, 0, account, 0)
+		if err != nil {
+			unread = append(unread, box.Name)
 		}
-		id := strings.TrimSpace(c.MessageID)
-		if id != "" && seen[id] {
+		// Filtered folder by folder, so only one subject is kept in memory.
+		msgs = slices.DeleteFunc(msgs, func(m MailSummary) bool { return normalizeSubject(m.Subject) != subject })
+		decorateMessages(msgs, profile.Name, account)
+		candidates = append(candidates, msgs...)
+	}
+	thread, unlinked = threadOf(seed, candidates)
+	if len(unread) > 0 {
+		return thread, unlinked, fmt.Errorf("could not read %s", strings.Join(unread, ", "))
+	}
+	return thread, unlinked, nil
+}
+
+// threadOf splits the candidates sharing seed's normalised subject, once each
+// and oldest first, into those that reply headers connect to seed and those
+// that they do not. A shared subject alone proves nothing: automated mail
+// repeats it across unrelated matters. Two messages are connected when one names
+// the other, or both name a third, held here or not.
+func threadOf(seed MailSummary, candidates []MailSummary) (thread, unlinked []MailSummary) {
+	subject := normalizeSubject(seed.Subject)
+	// seed goes first: it is in its thread whatever the lookup returned.
+	all := []MailSummary{seed}
+	for _, c := range candidates {
+		if normalizeSubject(c.Subject) == subject {
+			all = append(all, c)
+		}
+	}
+
+	parent := map[string]string{}
+	var root func(string) string
+	root = func(id string) string {
+		p, ok := parent[id]
+		if !ok || p == id {
+			return id
+		}
+		parent[id] = root(p)
+		return parent[id]
+	}
+	// Every copy of a message is linked before any is judged: one copy may
+	// carry a header another lacks.
+	for _, m := range all {
+		own := bareMessageID(m.MessageID)
+		for _, ref := range headerMessageIDs(m.InReplyTo + " " + m.References) {
+			if a, b := root(own), root(ref); a != b {
+				parent[a] = b
+			}
+		}
+	}
+
+	want := root(bareMessageID(seed.MessageID))
+	seen := map[string]bool{}
+	for _, m := range all {
+		id := bareMessageID(m.MessageID)
+		if seen[id] {
 			continue
 		}
 		seen[id] = true
-		thread = append(thread, c)
+		if root(id) == want {
+			thread = append(thread, m)
+		} else {
+			unlinked = append(unlinked, m)
+		}
 	}
-	if len(thread) == 0 {
-		return []MailSummary{seed}, nil
+	for _, list := range [][]MailSummary{thread, unlinked} {
+		sort.SliceStable(list, func(i, j int) bool { return list[i].When.Before(list[j].When) })
 	}
-	sort.SliceStable(thread, func(i, j int) bool { return thread[i].When.Before(thread[j].When) })
-	return thread, nil
+	return thread, unlinked
+}
+
+func bareMessageID(id string) string {
+	return strings.Trim(strings.TrimSpace(id), "<>")
+}
+
+func sameMessageID(a, b string) bool { return bareMessageID(a) == bareMessageID(b) }
+
+var bracketedID = regexp.MustCompile(`<([^<>\s]+)>`)
+
+// headerMessageIDs lists the Message-IDs an In-Reply-To or References value
+// names. Some clients write them without brackets; prose around an ID is not one.
+func headerMessageIDs(value string) []string {
+	var ids []string
+	for _, m := range bracketedID.FindAllStringSubmatch(value, -1) {
+		ids = append(ids, m[1])
+	}
+	if ids != nil {
+		return ids
+	}
+	for _, f := range strings.Fields(value) {
+		if strings.Contains(f, "@") {
+			ids = append(ids, strings.Trim(f, "<>,;"))
+		}
+	}
+	return ids
+}
+
+// cutThread keeps limit messages of a thread that is longer: the one that
+// matched, then the newest of the others, in the thread's order.
+func cutThread(thread []MailSummary, matched string, limit int) []MailSummary {
+	at := slices.IndexFunc(thread, func(m MailSummary) bool { return sameMessageID(m.MessageID, matched) })
+	if at < 0 || at >= len(thread)-limit {
+		return thread[len(thread)-limit:]
+	}
+	return append([]MailSummary{thread[at]}, thread[len(thread)-limit+1:]...)
 }
 
 // findByMessageID resolves one message by its exact identifier, preferring the

@@ -95,11 +95,65 @@ TB_SYNC_TIMEOUT=30s tb mail fetch --profile default --sync
 tb mail sync --profile default --timeout 30s
 ```
 
+## When downloaded mail goes missing
+
+The mail client owns the mailbox files, and it can remove them, for example while it rebuilds an
+account's folder list. The server still has the mail, but a search of this machine no longer
+does, and nothing about an empty answer shows it.
+
+So `tb` keeps a record of the mailbox files and their sizes beside the cache. It writes the record
+before it starts the client and compares afterwards. Because the record is kept, a sync that was
+killed half way, or a client that removed files while running on its own, is caught by the next
+sync or search.
+
+A folder that is gone, or has lost more than a quarter of its size and at least 64 KiB (or is now
+empty), is looked at before it is reported. It is not a loss when:
+
+| What happened | How `tb` can tell |
+|---|---|
+| The folder was moved | The same bytes are under another name |
+| The account was removed | No configured account owns the directory |
+| The folder was deleted or renamed | The server no longer lists it |
+| It was compacted, or mail was deleted | The file holds every message the server does, matched by its headers, less 2% |
+| A local folder was compacted | Every message not marked deleted is still there |
+| Local Trash or Junk was emptied | Emptying them is routine |
+
+Everything else is reported, including what `tb` cannot check: a server it cannot reach, a folder
+it cannot match to one on the server, and a local folder that simply shrank. A server check signs
+in to that account, lists and opens folders read-only, and reads nothing but message counts and
+the `Message-ID` and `Date` headers. A slow server can take minutes over a large folder.
+
+A count alone would not do. A downloaded folder can still hold messages that were deleted or moved
+on the server, often with no flag to say so, and can hold one message twice. Those copies could
+make up the number while live mail is gone. So each server message is looked for by its
+`Message-ID`, or its `Date` if it has none. A few servers hold messages they send no headers for;
+a leftover copy on disk stands for each of those.
+
+`tb mail sync` exits 1 and names each folder. A `--sync` on a read command warns and carries on,
+since the new mail did arrive. `tb q` lists the folders under
+`coverage.folders_missing_downloaded_mail` and does not report `verified`, so an empty answer
+exits 3. `tb search`, `tb recent` and `tb unified` print a warning.
+
+To repair it, let the client download the folder again (open it, or use **Repair Folder** in its
+properties), then run `tb mail sync`. If the loss is expected, say so once, with the folder name
+exactly as printed:
+
+```bash
+tb mail store                                             # check again and list what is missing
+tb mail store --accept ImapMail/imap.example.com/Archive  # stop reporting this one
+```
+
+Two limits. The record starts at the first sync or search with this version, so mail that was
+already missing then is not noticed. And a sync that hands its work to a client that is already
+running returns before that client has finished; what it removes later is reported by the next
+sync or search.
+
 ## How tb avoids silent success
 
 The same principle runs through the rest of the tool. Each of these is deliberate:
 
 - A `--sync` that cannot reach a display fails instead of falling through to the old cache.
+- A sync after which downloaded mail is missing fails and names the folders.
 - A sync that changed nothing says so, instead of assuming it worked.
 - Empty results name the folders actually searched, so "no matches" is never confused with
   "wrong mailbox".

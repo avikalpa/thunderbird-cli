@@ -112,13 +112,20 @@ func processIsMailClient(pid int) bool {
 	if err != nil {
 		return false
 	}
-	cmdline := strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " "))
-	if !strings.Contains(cmdline, "thunderbird") && !strings.Contains(cmdline, "betterbird") {
-		return false
+	return cmdlineIsMailClient(string(raw))
+}
+
+// cmdlineIsMailClient judges a /proc/<pid>/cmdline blob by the program being
+// run, never by its arguments: a shell, editor or test binary that merely
+// mentions Thunderbird is not a mail client, and borrowing its display variables
+// can point a sync at a display that does not exist.
+func cmdlineIsMailClient(cmdline string) bool {
+	program, _, _ := strings.Cut(cmdline, "\x00")
+	switch strings.ToLower(filepath.Base(program)) {
+	case "thunderbird", "thunderbird-bin", "thunderbird-esr", "betterbird", "betterbird-bin":
+		return true
 	}
-	// Content/renderer children carry the same session but are noisier to
-	// attribute; the parent process is enough and is scanned first in pid order.
-	return true
+	return false
 }
 
 // parseSessionEnviron extracts and validates the session variables from a raw

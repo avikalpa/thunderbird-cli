@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 	"regexp"
+	"runtime"
 	"text/tabwriter"
 	"unicode"
 	"unicode/utf8"
@@ -80,6 +82,9 @@ type MailSummary struct {
 	References      string
 	ReplyTo         string
 	Attachments     []attachmentInfo
+	// BodyMissing says why there is no body to show (parseMessageFull,
+	// hydrateMessages).
+	BodyMissing string
 	// AlsoIn lists the other folders holding the same Message-ID, so a message
 	// delivered to several accounts collapses to one result.
 	AlsoIn []string
@@ -184,6 +189,10 @@ func mailMain(args []string) {
 		// Alias for compose.
 		mailMain(append([]string{"compose"}, args[1:]...))
 		return
+	case "offline":
+		if err := runOfflineCLI(app, args[1:]); err != nil {
+			log.Fatalf("offline: %v", err)
+		}
 	case "index":
 		cmd := flag.NewFlagSet("index", flag.ExitOnError)
 		profileName := cmd.String("profile", "", "profile name or path")
@@ -494,12 +503,56 @@ func mailMain(args []string) {
 		mailbox := cmd.String("mailbox", "", "sent mailbox override")
 		wait := cmd.Duration("wait", 15*time.Second, "how long to poll IMAP for the sent copy")
 		limit := cmd.Int("limit", 1, "maximum matching messages to print")
+		var encoded [3]*string
+		b64Flags := []struct {
+			name  string
+			value *string
+		}{{"from", from}, {"message-id", messageID}, {"profile", profileName}}
+		for i, f := range b64Flags {
+			encoded[i] = cmd.String(f.name+"-b64", "", "--"+f.name+", base64url-encoded (printed for Windows shells)")
+		}
 		cmd.Parse(args[1:])
+		for i, f := range b64Flags {
+			if err := flagFromB64(f.name, f.value, *encoded[i]); err != nil {
+				log.Fatalf("sentcheck: %v", err)
+			}
+		}
 		if *subject == "" && *messageID == "" {
-			log.Fatalf("sentcheck: one of --subject or --message-id is required")
+			log.Printf("sentcheck: one of --subject or --message-id is required")
+			os.Exit(exitSentUnknown)
 		}
 		if err := app.sentcheck(*profileName, *from, *subject, *messageID, *mailbox, *wait, *limit); err != nil {
-			log.Fatalf("sentcheck: %v", err)
+			var notFound *sentNotFoundError
+			if errors.As(err, &notFound) {
+				log.Printf("sentcheck: %v", err)
+				os.Exit(exitSentNotFound)
+			}
+			log.Printf("sentcheck: could not check, so this does not show whether the message was sent: %v", err)
+			os.Exit(exitSentUnknown)
+		}
+	case "quota":
+		cmd := flag.NewFlagSet("quota", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		account := cmd.String("account", "", "report one account only")
+		accountShort := cmd.String("ac", "", "alias for --account")
+		asJSON := cmd.Bool("json", false, "emit JSON output")
+		breakdown := cmd.Bool("breakdown", false, "also list senders, years, attachments and the largest messages")
+		top := cmd.Int("top", 10, "rows per breakdown list")
+		cmd.Parse(args[1:])
+		if pos := cmd.Args(); len(pos) > 0 {
+			log.Fatalf("quota: unexpected argument %q (name an account with --account)", pos[0])
+		}
+		acct := *account
+		if acct == "" {
+			acct = *accountShort
+		}
+		err := app.mailQuota(os.Stdout, quotaOptions{Profile: *profileName, Account: acct, JSON: wantJSON(*asJSON), Breakdown: *breakdown, Top: *top, Progress: os.Stderr})
+		if errors.Is(err, errQuotaPartial) {
+			fmt.Fprintf(os.Stderr, "quota: %v\n", err)
+			os.Exit(exitCodeQuotaPartial)
+		}
+		if err != nil {
+			log.Fatalf("quota: %v", err)
 		}
 	case "authcheck":
 		cmd := flag.NewFlagSet("authcheck", flag.ExitOnError)
@@ -589,6 +642,18 @@ func mailMain(args []string) {
 		if err := app.sync(*profileName, syncOptions{Timeout: *timeout, Headless: *headless}); err != nil {
 			log.Fatalf("sync: %v", err)
 		}
+	case "store":
+		cmd := flag.NewFlagSet("store", flag.ExitOnError)
+		profileName := cmd.String("profile", "", "profile name or path")
+		var accept []string
+		cmd.Func("accept", "stop reporting a folder as missing mail (repeatable)", func(v string) error {
+			accept = append(accept, v)
+			return nil
+		})
+		cmd.Parse(args[1:])
+		if err := app.mailStore(os.Stdout, *profileName, accept); err != nil {
+			log.Fatalf("store: %v", err)
+		}
 	case "help", "-h", "--help":
 		mailUsage()
 	case "wait-code":
@@ -606,12 +671,27 @@ func mailMain(args []string) {
 		folderLike := cmd.String("folder", "", "folder name/substring to search")
 		query := cmd.String("query", "", "substring match against subject/from/body")
 		messageID := cmd.String("message-id", "", "exact Message-ID match; more reliable than substring search when you already have a recent/raw hit")
-		limit := cmd.Int("limit", 1, "max messages to display")
+		messageIDB64 := cmd.String("message-id-b64", "", "--message-id, base64url-encoded (printed for Windows shells)")
+		profileB64 := cmd.String("profile-b64", "", "--profile, base64url-encoded (printed for Windows shells)")
+		limit := cmd.Int("limit", 1, fmt.Sprintf("max messages to display; with --thread, of the conversation (then %d unless given, 0 for all)", readThreadLimit))
 		account := cmd.String("account", "", "filter by account email")
 		accountShort := cmd.String("ac", "", "alias for --account")
-		thread := cmd.Bool("thread", false, "if set, show entire thread (same subject) after first match")
+		thread := cmd.Bool("thread", false, "show the conversation (same subject) of the first match, oldest first")
 		saveAttach := cmd.String("save-attachments", "", "write the message's attachments into this directory")
 		cmd.Parse(args[1:])
+		if err := flagFromB64("message-id", messageID, *messageIDB64); err != nil {
+			log.Fatalf("show: %v", err)
+		}
+		if err := flagFromB64("profile", profileName, *profileB64); err != nil {
+			log.Fatalf("show: %v", err)
+		}
+		if *thread {
+			given := false
+			cmd.Visit(func(f *flag.Flag) { given = given || f.Name == "limit" })
+			if !given {
+				*limit = readThreadLimit
+			}
+		}
 		if *messageID == "" && (*folderLike == "" || *query == "") {
 			log.Fatalf("show: either --message-id, or both --folder and --query, are required")
 		}
@@ -642,13 +722,16 @@ func mailUsage() {
 	log.Println("  unified [--profile p] [--account/--ac email] [--limit N] [--query q] [--raw] [--sync] [--oldest] [--ignore-account a,b] [--ignore-folder x,y]  show a unified inbox list across accounts")
 	log.Println("  search <query> [--since/--ds YYYY-MM-DD] [--till/--dt YYYY-MM-DD] [--account/--ac email] [--to addr] [--folder name] [--refresh] [--full-rescan] [--raw] [--fuzzy]")
 	log.Println("  wait-code [--account email] [--to addr] [--from sender] [--query q] [--since spec] [--timeout 2m] [--interval 3s] [--mode auto|imap|local] [--code-regex re]")
+	log.Println("  offline [--profile p] [--account/--ac email] [--apply] [--marionette host:port]  report folders that have headers but no message bodies; --apply marks them for offline use and downloads them")
 	log.Println("  index [--profile p] [--folder f] [--account/--ac email] [--tail N]   prebuild cache for faster search")
 	log.Println("  fetch [--profile p] [--sync] [--prune] [--full] [--account/--ac email] [--folder f] [--max-messages N] [--tail N]  ingest mail into the configured cache backend")
 	log.Println("  sync [--profile p] [--timeout 90s] [--headless]  run Thunderbird/Betterbird sync without requiring a cache backend")
+	log.Println("  store [--profile p] [--accept <folder>]  check that downloaded mail is still on disk (exit 1 if some is missing)")
 	log.Println("  show/read [... --save-attachments DIR]  extract attachments to disk")
 	log.Println("  show/read [--folder <name> --query <text> | --message-id <id>] [--profile p] [--account/--ac email] [--limit N] [--thread]  print full messages or a whole thread")
 	log.Println("  compose/send --to ... [--from a@b] [--subject s] [--body t | --body-file f] [--in-reply-to <id>] [--references <ids>] [--send --open=false] [--verify 30s]  open or headlessly send mail")
-	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP")
+	log.Println("  sentcheck [--from a@b] [--subject s | --message-id id] [--profile p] [--mailbox Sent] [--wait 15s] [--limit N]  verify sent mail online via IMAP (exit 0 found, 1 not there, 2 could not check)")
+	log.Println("  quota [--account/--ac email] [--breakdown] [--top N] [--json]  show how full each IMAP account is and what takes the space; read-only")
 	log.Println("  authcheck --from a@b --to c@d [--read-as x@y] [--wait 2m] [--mailboxes m1,m2]  send a test and print authentication headers from the receiving account")
 	log.Println("  move [--profile p] --account a@b --source-mailbox Junk --dest-mailbox INBOX [--message-id <id> | --subject s] [--limit N]  move matching remote IMAP mail")
 	log.Println("  recover --folder <name> [--apply]    recover mail that lost its separator lines; only reports unless --apply")
@@ -745,6 +828,7 @@ func (a *App) recent(folder, profileName, accountEmail string, limit int, query 
 			return fmt.Errorf("sync profile %s: %w (re-run without --sync to search the existing cache)", profile.Name, err)
 		}
 	}
+	a.logStoreLosses(profile, accountEmail)
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
@@ -787,7 +871,7 @@ func (a *App) recent(folder, profileName, accountEmail string, limit int, query 
 	if len(messages) == 0 {
 		// Name the folders actually read: an empty result must never be
 		// confusable with having read the wrong mailbox.
-		fmt.Printf("No messages found in %s (%d folder(s): %s).\n", scope, len(boxes), describeFolders(boxes, 6))
+		printNothingFound(fmt.Sprintf("No messages found in %s (%d folder(s): %s).", scope, len(boxes), describeFolders(boxes, 6)), profile, accountEmail, folder)
 		return nil
 	}
 	sort.Slice(messages, func(i, j int) bool {
@@ -860,6 +944,7 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 		}
 	}
 
+	a.logStoreLosses(profile, accountEmail)
 	boxes, err := a.listMailboxes(profile)
 	if err != nil {
 		return err
@@ -898,7 +983,7 @@ func (a *App) unifiedInbox(profileName, accountEmail string, limit int, query st
 		messages = append(messages, boxMessages...)
 	}
 	if len(messages) == 0 {
-		fmt.Println("No messages found.")
+		printNothingFound("No messages found.", profile, accountEmail, "")
 		return nil
 	}
 
@@ -1336,6 +1421,7 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 		return a.searchDirectWithRecipient(profile, query, folderLike, accountEmail, recipient, limit, raw, since, till, fuzzy)
 	}
 	var warnings []string
+	gaps := headersOnlyWarnings(profile, profileName, accountEmail, folderLike)
 	if boxes, bErr := a.listMailboxes(profile); bErr == nil {
 		boxes = boxesInScope(boxes, acctScope)
 		if folderLike != "" {
@@ -1348,6 +1434,7 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 			boxes = named
 		}
 		warnings = unreadableWarnings(ctx, store, profile, boxes)
+		warnings = append(warnings, a.storeLossWarnings(profile, acctScope)...)
 		dirToAccount, _ := a.accountDirIndex(profile)
 		warnings = append(warnings, staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)...)
 	}
@@ -1369,30 +1456,43 @@ func (a *App) searchWithRecipient(query, profileName, folderLike, accountEmail, 
 				profile:        profile.Name,
 			})
 			if fallbackErr == nil && len(fallbackHits) > 0 {
-				fmt.Println("No matches in the requested date range.")
+				fmt.Println(onlyWhatWasRead("No matches in the requested date range.", gaps))
 				scope := "outside the date filter"
 				if !since.IsZero() {
 					scope = "in the 90 days before --since (or after)"
 				}
 				fmt.Printf("Found %d matching message(s) %s. Best match: %s | %s | %s\n", len(fallbackHits), scope, fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
-				for _, w := range warnings {
+				for _, w := range append(warnings, gaps...) {
 					fmt.Println(w)
 				}
 				return nil
 			}
 		}
-		fmt.Println("No matches.")
-		for _, w := range warnings {
+		fmt.Println(onlyWhatWasRead("No matches.", gaps))
+		for _, w := range append(warnings, gaps...) {
 			fmt.Println(w)
 		}
 		return nil
 	}
 	// The hits are for stdout; a script parsing them must not meet these.
-	for _, w := range warnings {
+	for _, w := range append(warnings, gaps...) {
 		log.Print(w)
 	}
-	return printHits(hits, limit, raw)
+	return printWindowHits(hits, limit, raw, since, till)
+}
+
+// printWindowHits prints search hits and logs any the date window could not be
+// applied to.
+func printWindowHits(hits []MailSummary, limit int, raw bool, since, till time.Time) error {
+	sortHits(hits, "")
+	if limit > 0 && len(hits) > limit {
+		hits = hits[:limit]
+	}
+	if note := undatedNote(hits, since, till); note != "" {
+		log.Printf("warn: %s", note)
+	}
+	return printSortedHits(hits, 0, raw)
 }
 
 func (a *App) searchDirect(profile Profile, query, folderLike, accountEmail string, limit int, raw bool, since, till time.Time, fuzzy bool) error {
@@ -1405,6 +1505,10 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 		return err
 	}
 	warnings := staleAccountWarnings(boxes, dirToAccount, time.Now(), staleAccountThreshold)
+	// An address that names no account was refused by searchBoxes above.
+	scope, _ := resolveAccountScope(profile, accountEmail)
+	warnings = append(warnings, a.storeLossWarnings(profile, scope)...)
+	gaps := headersOnlyWarnings(profile, profile.Name, accountEmail, folderLike)
 	hits, err := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, limit, since, till, fuzzy)
 	if err != nil {
 		return err
@@ -1413,25 +1517,25 @@ func (a *App) searchDirectWithRecipient(profile Profile, query, folderLike, acco
 		if !since.IsZero() || !till.IsZero() {
 			fallbackHits, fallbackErr := directSearchMailboxesWithRecipient(profile.Name, boxes, dirToAccount, query, recipient, 3, time.Time{}, time.Time{}, fuzzy)
 			if fallbackErr == nil && len(fallbackHits) > 0 {
-				fmt.Println("No matches in the requested date range.")
+				fmt.Println(onlyWhatWasRead("No matches in the requested date range.", gaps))
 				fmt.Printf("Found %d matching message(s) outside the date filter. Newest match: %s | %s | %s\n", len(fallbackHits), fallbackHits[0].Date, fallbackHits[0].From, fallbackHits[0].Subject)
 				fmt.Println("Tip: rerun without --since/--till or widen the date range.")
-				for _, w := range warnings {
+				for _, w := range append(warnings, gaps...) {
 					fmt.Println(w)
 				}
 				return nil
 			}
 		}
-		fmt.Println("No matches.")
-		for _, w := range warnings {
+		fmt.Println(onlyWhatWasRead("No matches.", gaps))
+		for _, w := range append(warnings, gaps...) {
 			fmt.Println(w)
 		}
 		return nil
 	}
-	for _, w := range warnings {
+	for _, w := range append(warnings, gaps...) {
 		log.Print(w)
 	}
-	return printHits(hits, limit, raw)
+	return printWindowHits(hits, limit, raw, since, till)
 }
 
 func (a *App) searchBoxes(profile Profile, folderLike, accountEmail string) ([]Mailbox, map[string]string, error) {
@@ -1618,11 +1722,29 @@ func (a *App) ingestProfile(ctx context.Context, store messageStore, profile Pro
 	return nil
 }
 
+// syncProfile syncs on behalf of a command that goes on to read the mail. Mail
+// that has gone missing is warned about here and in that command's results; it
+// does not stop the command, which still has the newly fetched mail to show.
 func (a *App) syncProfile(profile Profile) error {
-	return a.syncProfileWithOptions(profile, syncOptions{Timeout: syncTimeout()})
+	lossErr, syncErr := a.guardedSync(profile, syncOptions{Timeout: syncTimeout()})
+	if lossErr != nil {
+		log.Printf("WARNING: %v", lossErr)
+	}
+	return syncErr
 }
 
-func (a *App) syncProfileWithOptions(profile Profile, opts syncOptions) error {
+// guardedSync runs the mail client between two looks at the downloaded mail.
+// The second look happens whether or not the client succeeded.
+func (a *App) guardedSync(profile Profile, opts syncOptions) (lossErr, syncErr error) {
+	before, _ := a.checkStore(profile, nil, storeCheck{})
+	syncErr = a.runClientSync(profile, opts)
+	if _, losses := a.checkStore(profile, before, storeCheck{askServer: true, recheck: true}); len(losses) > 0 {
+		lossErr = &storeLossError{losses}
+	}
+	return lossErr, syncErr
+}
+
+func (a *App) runClientSync(profile Profile, opts syncOptions) error {
 	if opts.Timeout <= 0 {
 		opts.Timeout = syncTimeout()
 	}
@@ -1730,8 +1852,9 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := a.syncProfileWithOptions(profile, opts); err != nil {
-		return err
+	lossErr, syncErr := a.guardedSync(profile, opts)
+	if syncErr != nil {
+		return errors.Join(syncErr, lossErr)
 	}
 	// Remember that the local store was brought in step with the server, so a
 	// later search can say so instead of guessing.
@@ -1739,7 +1862,7 @@ func (a *App) sync(profileName string, opts syncOptions) error {
 		recordSync(context.Background(), store, profile)
 		store.Close()
 	}
-	return nil
+	return lossErr
 }
 
 func (a *App) compose(profileName string, req composeRequest, openComposer, sendNow bool, verifyWait time.Duration) error {
@@ -1933,8 +2056,8 @@ func (a *App) verifySend(profile Profile, req composeRequest, res sendResult, wa
 		return "", &postSendError{
 			Result: res,
 			Err: fmt.Errorf("message sent (Message-ID %s) but not confirmed in the Sent mailbox within %s: %w; "+
-				"do NOT re-send — re-check with: tb mail sentcheck --from %s --message-id %s",
-				res.MessageID, wait, err, req.From, res.MessageID),
+				"do NOT re-send — re-check with: %s",
+				res.MessageID, wait, err, sentcheckCommand(req.From, res.MessageID, a.profileSelector(profile), runtime.GOOS)),
 		}
 	}
 	return check.Mailbox, nil
@@ -2922,6 +3045,10 @@ func directSearchMailboxes(profile string, boxes []Mailbox, dirToAccount map[str
 }
 
 func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAccount map[string]string, query, recipient string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
+	return directSearchMailboxesFiltered(profile, boxes, dirToAccount, query, "", recipient, limit, since, till, fuzzy)
+}
+
+func directSearchMailboxesFiltered(profile string, boxes []Mailbox, dirToAccount map[string]string, query, sender, recipient string, limit int, since, till time.Time, fuzzy bool) ([]MailSummary, error) {
 	candidates, err := shortlistMailboxes(query, boxes)
 	if err != nil {
 		log.Printf("warn: direct search shortlist failed, scanning all candidate mailboxes: %v", err)
@@ -2931,9 +3058,12 @@ func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAc
 		return nil, nil
 	}
 	match := makeSearchMatcher(query, fuzzy)
+	senderLower := strings.ToLower(strings.TrimSpace(sender))
 	recipLower := strings.ToLower(strings.TrimSpace(recipient))
+	// A cap applied while scanning would count messages the filters then drop.
+	filtering := senderLower != "" || recipLower != ""
 	boxLimit := limit
-	if recipLower != "" {
+	if filtering {
 		boxLimit = 0
 	}
 	var hits []MailSummary
@@ -2944,10 +3074,10 @@ func directSearchMailboxesWithRecipient(profile string, boxes []Mailbox, dirToAc
 			log.Printf("warn: search %s: %v", box.Name, err)
 			continue
 		}
-		if recipLower != "" {
+		if filtering {
 			var filtered []MailSummary
 			for _, h := range boxHits {
-				if strings.Contains(strings.ToLower(h.Recipients), recipLower) {
+				if strings.Contains(strings.ToLower(h.From), senderLower) && strings.Contains(strings.ToLower(h.Recipients), recipLower) {
 					filtered = append(filtered, h)
 				}
 			}
@@ -3308,25 +3438,32 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		// across every account. Say so, or the first hit looks authoritative.
 		log.Printf("info: --folder %q matched %d folders: %s", folderLike, len(boxes), describeFolders(boxes, 6))
 	}
-	if messageID != "" && !thread {
+	// With --thread this first pass only finds the message that matches; the
+	// conversation is collected afterwards, from all of these folders.
+	searched := boxes
+	if messageID != "" {
 		boxes = indexedFolderFirst(profile, messageID, boxes)
 	}
+
 	// needle lets a Message-ID read skip the full MIME decode of every message
 	// that cannot be the one asked for; only a raw-byte hit is parsed.
 	var needle []byte
-	if messageID != "" && !thread && !isSyntheticMessageID(messageID) {
+	if messageID != "" && !isSyntheticMessageID(messageID) {
 		needle = []byte(strings.Trim(strings.TrimSpace(messageID), "<>"))
 	}
 	queryLower := strings.ToLower(query)
 	count := 0
 	var skips skipTracker
-	var threadSubject string
-	var threadMsgs []struct {
-		summary  MailSummary
-		bodyText string
+	var seed *threadMessage
+	// A thread starts from one match; --limit then bounds the thread.
+	enough := func() bool {
+		if thread {
+			return seed != nil
+		}
+		return limit > 0 && count >= limit
 	}
 	for _, target := range boxes {
-		if limit > 0 && count >= limit && !thread {
+		if enough() {
 			break
 		}
 		f, err := os.Open(target.Path)
@@ -3344,7 +3481,7 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 			targetAccount = accountForPath(target.Path, dirToAccount)
 		}
 		for {
-			if limit > 0 && count >= limit && !thread {
+			if enough() {
 				break
 			}
 			msgReader, err := reader.NextMessage()
@@ -3375,25 +3512,11 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 			if targetAccount != "" {
 				summary.Account = targetAccount
 			}
-			normSub := normalizeSubject(summary.Subject)
-			if thread && threadSubject != "" {
-				if normSub == threadSubject {
-					threadMsgs = append(threadMsgs, struct {
-						summary  MailSummary
-						bodyText string
-					}{summary: summary, bodyText: bodyText})
-				}
-				continue
-			}
 			if !matchMessage(summary, bodyText, queryLower, messageID) {
 				continue
 			}
 			if thread {
-				threadSubject = normSub
-				threadMsgs = append(threadMsgs, struct {
-					summary  MailSummary
-					bodyText string
-				}{summary: summary, bodyText: bodyText})
+				seed = &threadMessage{summary, bodyText}
 			} else {
 				count++
 				printFullMessage(summary, bodyText)
@@ -3402,29 +3525,123 @@ func (a *App) showMail(profileName, folderLike, query, messageID, accountEmail s
 		}
 		_ = f.Close()
 	}
+	var conversation []threadMessage
+	if seed != nil {
+		conversation, err = threadFromFiles(searched, *seed, accountEmail, dirToAccount, &skips)
+		if err != nil {
+			return err
+		}
+	}
 	skips.report()
-	if thread {
-		if len(threadMsgs) == 0 {
-			fmt.Printf("No matches in %d folder(s): %s.\n", len(boxes), describeFolders(boxes, 6))
-			return nil
-		}
-		sort.Slice(threadMsgs, func(i, j int) bool {
-			if threadMsgs[i].summary.When.IsZero() || threadMsgs[j].summary.When.IsZero() {
-				return threadMsgs[i].summary.Date > threadMsgs[j].summary.Date
-			}
-			return threadMsgs[i].summary.When.Before(threadMsgs[j].summary.When)
-		})
-		if limit > 0 && len(threadMsgs) > limit {
-			threadMsgs = threadMsgs[:limit]
-		}
-		for _, tm := range threadMsgs {
-			printFullMessage(tm.summary, tm.bodyText)
-			fmt.Println(strings.Repeat("-", 80))
-		}
-	} else if count == 0 {
-		fmt.Printf("No matches in %d folder(s): %s.\n", len(boxes), describeFolders(boxes, 6))
+	missed := count == 0 && seed == nil
+	if missed && messageID != "" && printIndexedOnly(profile, messageID, searched, folderLike != "" || accountEmail != "") {
+		return nil
+	}
+	if missed {
+		printNothingFound(fmt.Sprintf("No matches in %d folder(s): %s.", len(searched), describeFolders(searched, 6)), profile, accountEmail, folderLike)
+		return nil
+	}
+	if seed != nil {
+		printThread(conversation, seed.summary.MessageID, limit)
 	}
 	return nil
+}
+
+// readThreadLimit bounds `tb read --thread` when --limit is not given. A real
+// conversation fits; a subject that automated mail repeats does not flood.
+const readThreadLimit = 50
+
+type threadMessage struct {
+	summary MailSummary
+	body    string
+}
+
+// threadFromFiles returns the messages of boxes that share seed's normalised
+// subject, once each and oldest first. seed is among them.
+func threadFromFiles(boxes []Mailbox, seed threadMessage, accountEmail string, dirToAccount map[string]string, skips *skipTracker) ([]threadMessage, error) {
+	out := []threadMessage{seed}
+	subject := normalizeSubject(seed.summary.Subject)
+	if strings.TrimSpace(subject) == "" {
+		return out, nil
+	}
+	seen := map[string]bool{bareMessageID(seed.summary.MessageID): true}
+	decode := new(mime.WordDecoder)
+	for _, target := range boxes {
+		f, err := os.Open(target.Path)
+		if err != nil {
+			return nil, err
+		}
+		reader, _, err := newMailboxReader(f)
+		if err != nil {
+			skips.note("show", target.Name, err)
+			_ = f.Close()
+			continue
+		}
+		account := accountEmail
+		if account == "" {
+			account = accountForPath(target.Path, dirToAccount)
+		}
+		for {
+			msgReader, err := reader.NextMessage()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				// A read error repeats; leave this folder.
+				skips.note("show", target.Name, err)
+				break
+			}
+			raw, err := io.ReadAll(io.LimitReader(msgReader, maxMessageBytes))
+			if err != nil {
+				skips.note("show", target.Name, err)
+				continue
+			}
+			// The subject alone decides, so read the headers before decoding
+			// the rest.
+			head, err := mail.ReadMessage(bytes.NewReader(raw))
+			if err != nil {
+				continue
+			}
+			got, _ := decode.DecodeHeader(head.Header.Get("Subject"))
+			if normalizeSubject(strings.TrimSpace(got)) != subject {
+				continue
+			}
+			summary, body, err := parseMessageFull(bytes.NewReader(raw), target.Name)
+			if err != nil || seen[bareMessageID(summary.MessageID)] {
+				continue
+			}
+			seen[bareMessageID(summary.MessageID)] = true
+			if account != "" {
+				summary.Account = account
+			}
+			out = append(out, threadMessage{summary, body})
+		}
+		_ = f.Close()
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].summary.When.Before(out[j].summary.When) })
+	return out, nil
+}
+
+// printThread prints a conversation oldest first. One longer than limit keeps
+// the message that matched and the newest others, and says so before anything
+// else, so that a reader who sees only the start knows. limit <= 0 is no limit.
+func printThread(conversation []threadMessage, matched string, limit int) {
+	summaries := make([]MailSummary, len(conversation))
+	bodies := map[string]string{}
+	for i, m := range conversation {
+		summaries[i] = m.summary
+		bodies[m.summary.MessageID] = m.body
+	}
+	if total := len(summaries); limit > 0 && total > limit {
+		summaries = cutThread(summaries, matched, limit)
+		fmt.Printf("Thread cut: %d of %d messages with this subject are printed (the one that matched and the newest), %d omitted. Raise --limit, or give --limit 0 for all.\n",
+			len(summaries), total, total-len(summaries))
+		fmt.Println(strings.Repeat("-", 80))
+	}
+	for _, m := range summaries {
+		printFullMessage(m, bodies[m.MessageID])
+		fmt.Println(strings.Repeat("-", 80))
+	}
 }
 
 func parseMessage(r io.Reader, folderName string) (MailSummary, string, error) {
@@ -3507,6 +3724,13 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 	if bodyText == "" {
 		bodyText = alt
 	}
+	var bodyMissing string
+	if strings.TrimSpace(bodyText) == "" {
+		bodyMissing = bodyNoText
+		if len(bytes.TrimSpace(bodyBytes)) == 0 {
+			bodyMissing = bodyNotStored
+		}
+	}
 	toClean := strings.TrimSpace(to)
 	ccClean := strings.TrimSpace(cc)
 	replyToClean := strings.TrimSpace(replyTo)
@@ -3522,8 +3746,17 @@ func parseMessageFull(r io.Reader, folderName string) (MailSummary, string, erro
 		MessageID:  messageIDOrSynthetic(msg.Header, folderName, bodyBytes),
 		Snippet:    snippetFromBody(plain, alt),
 		When:       whenTime,
+
+		BodyMissing: bodyMissing,
 	}, bodyText, nil
 }
+
+const (
+	bodyNotStored = "no stored body: the mail file holds only this message's headers"
+	bodyNoText    = "no text to show: the stored message has no readable plain-text or HTML part"
+	bodyNotOnDisk = "no stored body: the search index lists this message, but it was not found in a mail file tb could read " +
+		"(it may have been moved or deleted since it was indexed, or the file is damaged)"
+)
 
 func parseDateFlexible(dateHeader string) (time.Time, bool) {
 	if dateHeader == "" {
@@ -3601,6 +3834,10 @@ func printFullMessage(m MailSummary, body string) {
 	if m.Cc != "" {
 		fmt.Printf("Cc: %s\n", m.Cc)
 	}
+	// The index keeps To and Cc as one list, so do not call it either.
+	if m.To == "" && m.Cc == "" && m.Recipients != "" {
+		fmt.Printf("Recipients (To and Cc): %s\n", m.Recipients)
+	}
 	if m.ReplyTo != "" {
 		fmt.Printf("Reply-To: %s\n", m.ReplyTo)
 	}
@@ -3614,7 +3851,33 @@ func printFullMessage(m MailSummary, body string) {
 		fmt.Printf("Message-ID: %s\n", m.MessageID)
 	}
 	fmt.Println()
+	if strings.TrimSpace(body) == "" && m.BodyMissing != "" {
+		body = "(" + m.BodyMissing + ")"
+	}
 	fmt.Println(body)
+}
+
+// printIndexedOnly answers a read by Message-ID when no mail file holds the
+// message but the search index still lists it, which is how q can hit a message
+// that a scan of the folders cannot open. It prints what the index holds and
+// says the stored message is missing. It reports false when the index has no
+// such message in the folders the caller restricted the read to.
+func printIndexedOnly(profile Profile, messageID string, boxes []Mailbox, restricted bool) bool {
+	m, ok := indexedMessage(profile, messageID)
+	if !ok {
+		return false
+	}
+	if restricted && !slices.ContainsFunc(boxes, func(b Mailbox) bool { return b.Name == m.Folder }) {
+		return false
+	}
+	m.BodyMissing = bodyNotOnDisk
+	printFullMessage(m, "")
+	if strings.TrimSpace(m.Search) != "" {
+		fmt.Println("\nSearch index text (a lower-cased copy kept for searching, not the stored message):")
+		fmt.Println(m.Search)
+	}
+	fmt.Println(strings.Repeat("-", 80))
+	return true
 }
 
 func firstNonEmptyLine(body string) string {
@@ -3826,18 +4089,27 @@ func byteSize(n int64) string {
 // instead of every mailbox in the profile. The order of the rest is kept, so
 // a stale or missing index entry still falls back to the full scan.
 func indexedFolderFirst(profile Profile, messageID string, boxes []Mailbox) []Mailbox {
+	m, ok := indexedMessage(profile, messageID)
+	if !ok {
+		return boxes
+	}
+	return preferFolder(boxes, m.Folder)
+}
+
+// indexedMessage returns the search index's row for a Message-ID.
+func indexedMessage(profile Profile, messageID string) (MailSummary, bool) {
 	store, err := openStore()
 	if err != nil {
-		return boxes
+		return MailSummary{}, false
 	}
 	defer store.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hits, err := store.Search(ctx, queryOptions{profile: profile.Name, messageID: strings.TrimSpace(messageID), limit: 1})
 	if err != nil || len(hits) == 0 {
-		return boxes
+		return MailSummary{}, false
 	}
-	return preferFolder(boxes, hits[0].Folder)
+	return hits[0], true
 }
 
 // preferFolder returns boxes with the mailbox named folder first.

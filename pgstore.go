@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -154,6 +155,12 @@ func forceUTF8(s string) string {
 }
 
 func (s *pgStore) Search(ctx context.Context, q queryOptions) ([]MailSummary, error) {
+	// Neither is implemented here. Running the query without them would return
+	// mail that matches nothing the caller asked for; an error sends `tb q` to
+	// the file scan, which applies both.
+	if q.ftsExpr != "" || q.sender != "" {
+		return nil, errors.New("the postgres backend cannot apply search words or a sender filter")
+	}
 	var where []string
 	var args []interface{}
 	arg := func(v interface{}) string {

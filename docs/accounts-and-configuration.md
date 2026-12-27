@@ -29,6 +29,37 @@ command takes `--account` (or its short form `--ac`), it filters by the account'
 When a send takes `--from`, `tb` finds the identity with that address and sends through it. It
 never creates or edits an account.
 
+## How full each account is
+
+A full account starts refusing mail without any warning on your side. `tb mail quota` asks each
+IMAP account's server how much is used and sizes the mailboxes, so you can see whether deleting
+mail would help at all:
+
+```bash
+tb mail quota                                   # every IMAP account in the profile
+tb mail quota --account ops@example.com         # one of them
+tb mail quota --account ops@example.com --breakdown --top 20
+tb mail quota --json
+```
+
+The report shows the server's quota and the size of All Mail, Trash and Spam. A server without
+an All Mail folder gets every folder counted once instead. Where the quota is shared with other
+services, as Google's is with Drive and Photos, the report says how much is used outside the
+mailboxes; `tb` cannot see what that part consists of. Some servers report no quota at all, and
+the report says so. `--breakdown` adds senders, years received, attachment types and the largest
+messages. It reads the headers and structure of every message, so it is much slower than the
+plain report: about a minute for ten thousand messages on a quick server, and well over twenty
+minutes for fifty thousand on a slow one. The quota is printed as
+soon as the server answers and each mailbox size as it is known, and `--breakdown` reports on
+stderr which folder it has reached, so an interrupted run still shows how full the account is.
+Accounts are read one after another. With `--json` the document is written at the end; before a
+breakdown the same headline figures also go to stderr.
+
+The command only reads. It opens mailboxes with `EXAMINE`, so it deletes, moves and marks
+nothing. It exits 1 if an account could not be reached or signed in to, and 3 if a figure is
+missing, such as a Spam mailbox the server does not have. It signs in with the credentials
+already in the profile, so it needs a Linux build with NSS.
+
 ## Storing a password tb can send with
 
 The passwords in a profile's `logins.json` are encrypted against that profile's own `key4.db`,

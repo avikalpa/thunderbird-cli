@@ -142,6 +142,9 @@ tb reply "support ticket" --body-file reply.txt --send   # sends
 Use `--message-id` to reply to one exact message instead of resolving a thread, and `--account`
 to restrict the thread lookup to one account.
 
+A thread here is what reply headers link to the match. A message that only shares its subject is
+never chosen as the one to answer.
+
 You can also set the headers yourself with `tb mail compose`:
 
 ```bash
@@ -183,6 +186,19 @@ tb mail sentcheck --from ops@example.com --subject "the exact subject" --wait 30
 folder shows that it left your account. It is not proof that the recipient received it. For
 automated sends, look for evidence in Sent, and in the recipient's Inbox or Junk when you can,
 rather than trusting SMTP success alone.
+
+Read the exit status before concluding that something was never sent:
+
+| Exit | Meaning |
+|---|---|
+| `0` | The message is in the Sent folder, and its headers are printed. |
+| `1` | The Sent folder was searched to the end and holds no match. |
+| `2` | The check could not run or did not finish, so nothing is known about the message. |
+
+Only `1` means "not there", and only for the folder and account that the message names. It also
+lists other folders that look like Sent, which were not searched. Exit `2` covers a refused
+sign-in, a server that cannot be reached, a `--mailbox` that does not exist and a search that the
+server refused or never finished. Standard error says which.
 
 ## Testing how a provider judges your mail
 

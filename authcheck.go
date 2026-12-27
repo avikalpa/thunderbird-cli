@@ -177,6 +177,13 @@ func logoutWithin(imapClient *client.Client, limit time.Duration) {
 	}
 }
 
+// signInError marks a failure after the server was reached: no usable stored
+// credential, or one the server or token service refused.
+type signInError struct{ err error }
+
+func (e *signInError) Error() string { return e.err.Error() }
+func (e *signInError) Unwrap() error { return e.err }
+
 // openAccountIMAPIdle connects and signs in. A non-zero idle also bounds how
 // long the mail server or the token server may stay silent.
 func openAccountIMAPIdle(ctx context.Context, account sendAccountConfig, idle time.Duration) (*client.Client, func(), error) {
@@ -204,7 +211,7 @@ func openAccountIMAPIdle(ctx context.Context, account sendAccountConfig, idle ti
 		refreshToken, err := oauthRefreshToken(account)
 		if err != nil {
 			cleanup()
-			return nil, nil, err
+			return nil, nil, &signInError{err}
 		}
 		tokenCtx, cancelToken := ctx, context.CancelFunc(func() {})
 		if idle > 0 {
@@ -214,24 +221,24 @@ func openAccountIMAPIdle(ctx context.Context, account sendAccountConfig, idle ti
 		cancelToken()
 		if err != nil {
 			cleanup()
-			return nil, nil, err
+			return nil, nil, &signInError{err}
 		}
 		if err := imapClient.Authenticate(&xoauth2SASLClient{
 			Username: account.Incoming.Username,
 			Token:    accessToken,
 		}); err != nil {
 			cleanup()
-			return nil, nil, fmt.Errorf("IMAP auth for %s: %w", account.Incoming.Username, err)
+			return nil, nil, &signInError{fmt.Errorf("IMAP auth for %s: %w", account.Incoming.Username, err)}
 		}
 	default:
 		username, password, err := loadAccountIMAPCredential(account.Profile.AbsolutePath, "imap", account.Incoming.Hostname, account.Incoming.Username)
 		if err != nil {
 			cleanup()
-			return nil, nil, err
+			return nil, nil, &signInError{err}
 		}
 		if err := imapClient.Login(username, password); err != nil {
 			cleanup()
-			return nil, nil, fmt.Errorf("IMAP login for %s: %w", username, err)
+			return nil, nil, &signInError{fmt.Errorf("IMAP login for %s: %w", username, err)}
 		}
 	}
 	return imapClient, cleanup, nil

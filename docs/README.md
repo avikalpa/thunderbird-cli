@@ -13,7 +13,8 @@ the short introduction; start here once you want the detail.
 - [Sending, replying and checking sent mail](sending.md): composing, sending without a window,
   replying in a thread, exit codes, `sentcheck`, `authcheck` and moving mail out of Junk.
 - [Profiles, accounts and configuration](accounts-and-configuration.md): how profiles are found,
-  storing a password, what `tb` writes, and every environment variable.
+  how full each account is, storing a password, what `tb` writes, and every environment
+  variable.
 - [Using tb from scripts and coding agents](scripts-and-agents.md): JSON output, example agent
   instructions and habits that keep automated searches honest.
 - [Troubleshooting](troubleshooting.md): NSS errors, empty searches, `--sync` failures and

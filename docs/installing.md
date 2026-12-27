@@ -100,7 +100,8 @@ tb version
 
 `tb doctor` inspects profile detection, the cache backend and runtime dependencies, and reports
 which display `--sync` would use. `tb features` shows the cache backend and send capabilities
-compiled into this build. `tb version` prints the build version.
+compiled into this build. `tb version` (or
+`tb --version`) prints the build version and commit.
 
 ## What each platform supports
 

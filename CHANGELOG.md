@@ -15,6 +15,109 @@ This file is the second product surface after the README. It should tell a serio
   `From `, proves the edit can be undone to the original bytes, and keeps the
   file date. It refuses while a mail client holds the folder, or when a message
   boundary is in doubt. The "could not be read" warning now names the command.
+- **`tb read --thread` prints the conversation, not one message of it.**
+  `--limit` defaults to 1, so asking for a thread printed its oldest message
+  alone; with a larger limit the newest ones were cut, without a word; and
+  messages stored before the one that matched were never read. It now collects
+  the whole conversation from the folders being read, prints up to 50 messages
+  (`--limit 0` for all), and when it has to cut keeps the matching message and
+  the newest ones and says how many it left out.
+
+  ```bash
+  tb read --message-id '<id>' --thread
+  ```
+
+- **`tb mail quota --breakdown` no longer looks hung.** The quota and mailbox
+  sizes are printed as soon as they are known and progress goes to stderr
+  folder by folder, so a run that is interrupted still shows how full the
+  account is.
+- **A sync that loses downloaded mail now says so.** A mail client can delete or
+  truncate the mailboxes it downloaded and still exit cleanly, and every search
+  after that answers from what is left. `tb` now records each mailbox and its
+  size before a sync and checks afterwards. `tb mail sync` exits 1 and names
+  every folder that is gone or has shrunk sharply, `tb q` reports the coverage
+  as unverified until the mail is back, and the other search and list commands
+  warn. Deleted, moved and compacted folders are recognised and not reported.
+
+  ```bash
+  tb mail store
+  tb mail store --accept ImapMail/imap.example.com/Archive
+  ```
+
+- **A search says when a folder has headers and no message bodies.** IMAP
+  folders that are not kept for offline use hold headers only, and their
+  messages were never searched, yet an empty answer could report `verified`.
+  `tb q` now lists them in `coverage.folders_without_bodies`, sets
+  `coverage.next`, and exits 3 when nothing matched. `tb mail search`, `show`,
+  `recent` and `unified` warn and name the next command, and `tb wait-code`
+  counts such a folder as not searched in local mode. `tb mail offline` reports
+  them without changing anything; `tb mail offline --apply` has a client started
+  with Marionette mark them for offline use and download them.
+  `TB_ACCEPT_HEADERS_ONLY` accepts a folder by name.
+- **A busy index no longer fails the run.** A search that finds changed folders
+  writes them to the index, and re-reading a large one holds the write lock for
+  longer than the five seconds `tb` used to wait, so the second process stopped
+  with `database is locked`. Writes now wait up to two minutes, say so once on
+  stderr, and still end when the command's own deadline does.
+- **`tb --version` prints the version and commit**, the same as `tb version`.
+- **`tb mail quota` shows how full each account is before mail starts
+  bouncing.** For every IMAP account in the profile it reports the server's
+  quota and the size of All Mail, Trash and Spam (every folder where there is
+  no All Mail), so it is clear whether deleting mail would help at all.
+  `--breakdown` adds senders, years, attachment types and the largest
+  messages. It only reads: nothing is deleted, moved or marked.
+
+  ```bash
+  tb mail quota
+  tb mail quota --account ops@example.com --breakdown --top 20
+  ```
+
+- **`tb q --thread` no longer passes off a shared subject as a conversation.**
+  Two unrelated "Delivery status" messages came back as one thread. Reply headers
+  now decide membership; other messages with the subject are listed under
+  `same_subject`. `tb reply <query>` picks its target the same way, so it no
+  longer answers a stranger who used the same subject.
+- **A long thread keeps the message you searched for.** The default `--limit`
+  kept the oldest messages and could drop the matching reply without saying so.
+  It now keeps the match and the newest others, and reports how many it left out.
+- **The first search of a profile keeps your filters.** While the index was
+  empty, or when searching it failed, `tb q` scanned the mail files and ignored
+  `--from`, `--thread` and `--important`, so `tb q invoice --from
+  billing@example.com` could return anyone's mail without saying so. The scan now
+  applies them, collapses copies of one message like the indexed search, and a
+  scan that replaces a failed index search is reported as `unverified`. A result
+  expanded by `--thread` says that `--from` and the date window did not narrow
+  the thread, and mail with no readable date inside `--since`/`--till` is pointed
+  out.
+- **The PostgreSQL store no longer ignores search words or `--from`.** It
+  returned mail regardless of them. It now refuses: `tb q` with search words
+  scans the mail files instead, while `tb reply <query>`, `tb wait-code --from`
+  and a `tb q` time-window listing with `--from` report the failure.
+- **The `sentcheck` retry hint can be pasted.** Its Message-ID, address and
+  profile are quoted like those of the `read` command.
+- **The `read` command in search results opens the message it names.** It used
+  double quotes, so a shell expanded `$` in a Message-ID and the lookup found
+  nothing; an ID holding `$(...)` or backticks was run as a command. The ID is
+  now quoted literally: `tb read --message-id '<a$b@example.test>'`. The line also
+  names the searched profile. On Windows an ID that cmd.exe and PowerShell cannot
+  both quote is printed base64-encoded, as `--message-id-b64`.
+- **A missing body says why.** `tb q --body` adds `body_missing`, and `tb read`
+  prints the reason. The first search of an empty index now honours `--body` and
+  `--attachments` too. When the index lists a message that no mail file holds any
+  more, `tb read` shows the indexed headers and search text, labelled as such,
+  where it used to answer "No matches".
+- **`tb mail sentcheck` says "not found" only after a search that ran.** A Sent
+  folder that did not exist, a refused search or a dropped connection used to end
+  as `no sent message ... found`, which reads as "never sent". Exit `1` now means
+  the folder was searched to the end without a match. Exit `2` means the check
+  could not run or finish, and names the cause: sign-in, connection, missing
+  mailbox or search. A server that stops answering no longer hangs the command.
+  Scripts that treated every non-zero exit as "not sent" should test for `1`.
+  `tb mail sentcheck --from ops@example.test --subject "Invoice 12" --mailbox "Sent Items"`
+- **Sync no longer mistakes other programs for a running mail client.** From a
+  shell with no display, `tb` used to borrow the display variables of any
+  process whose command line mentioned Thunderbird, which could end a scheduled
+  sync in `cannot open display`. Only the mail client program itself counts now.
 - **`tb read` prints `To`, `Cc` and `Reply-To`.** Decoded recipient and
   reply-to headers are now shown whenever present, so identifying who a sent
   message went to no longer requires inspecting raw mbox files.

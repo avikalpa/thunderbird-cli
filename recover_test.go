@@ -107,7 +107,7 @@ func standardLost() []string {
 	}
 }
 
-func subjects(rep recoverReport) string {
+func recoveredSubjects(rep recoverReport) string {
 	var out []string
 	for _, m := range rep.Messages {
 		out = append(out, m.Subject)
@@ -122,7 +122,7 @@ func TestRecoverReportsWithoutWriting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.State != recoverRecoverable || subjects(rep) != "Scholarship decision|Interview slot" || rep.EscapedLines != 1 || rep.MessageIDLines != 2 {
+	if rep.State != recoverRecoverable || recoveredSubjects(rep) != "Scholarship decision|Interview slot" || rep.EscapedLines != 1 || rep.MessageIDLines != 2 {
 		t.Fatalf("report = %+v", rep)
 	}
 	if rep.Backup != "" || !strings.Contains(rep.Next, "--apply") || len(rep.Blockers) != 0 {
@@ -209,7 +209,7 @@ func TestRecoverKeepsAttachedAndPastedMessagesWhole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %+v", err, rep)
 	}
-	if got := subjects(rep); got != "Forward with attachment|Bare attachment|Inline forward" {
+	if got := recoveredSubjects(rep); got != "Forward with attachment|Bare attachment|Inline forward" {
 		t.Fatalf("messages = %q", got)
 	}
 	if len(rep.KeptInside) != 3 {
@@ -226,7 +226,7 @@ func TestRecoverSplitsADraftThatFollowsText(t *testing.T) {
 	first := strings.TrimRight(lostMail("one", "First", "<html>hello</html>\r\n"), "\r\n") + "\r\n"
 	fx := recoverFixture(t, first, draft, keptMail())
 	rep, err := fx.recover(t, recoverRequest{Apply: true})
-	if err != nil || subjects(rep) != "First|Unsent reply" {
+	if err != nil || recoveredSubjects(rep) != "First|Unsent reply" {
 		t.Fatalf("%v: %+v", err, rep)
 	}
 }
@@ -241,7 +241,7 @@ func TestRecoverSplitsAtOtherProgramWrittenFirstLines(t *testing.T) {
 		"Content-Type: text/plain\r\n\r\nsent\r\n"
 	fx := recoverFixture(t, lostMail("one", "First", "hello\r\n"), sent, keptMail())
 	rep, err := fx.recover(t, recoverRequest{Apply: true})
-	if err != nil || subjects(rep) != "First|Sent copy" {
+	if err != nil || recoveredSubjects(rep) != "First|Sent copy" {
 		t.Fatalf("%v: %+v", err, rep)
 	}
 }
@@ -290,7 +290,7 @@ func TestRecoverIsNotPutOffByHeaderTalkInsideALetter(t *testing.T) {
 	hops := "Received: from a.example.test by b.example.test; Mon, 2 Nov 2026 09:00:07 +0000\r\n" + lostMail("hops", "Two hops", "x\r\n")
 	fx := recoverFixture(t, lostMail("one", "First", talk), lostMail("two", "Second", "x\r\n"), hops, keptMail())
 	rep, err := fx.recover(t, recoverRequest{Apply: true})
-	if err != nil || subjects(rep) != "First|Second|Two hops" {
+	if err != nil || recoveredSubjects(rep) != "First|Second|Two hops" {
 		t.Fatalf("%v: %+v", err, rep)
 	}
 }

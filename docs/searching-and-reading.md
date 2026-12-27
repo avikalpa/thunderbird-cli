@@ -46,9 +46,24 @@ it prints JSON, and every result includes the command to read it:
   "message_id": "<...@helpdesk.example>",
   "subject": "Re: [Ticket 13421571] billing dispute ...",
   "date": "2026-07-23T11:07:51Z",
-  "read": "tb read --message-id \"<...@helpdesk.example>\""
+  "read": "tb read --message-id '<...@helpdesk.example>' --profile 'default-release'"
 }
 ```
+
+Run the `read` line as printed. It names the profile that was searched, so a hit in another
+profile opens too. The sender chooses the Message-ID and it can hold `$`, quotes or backticks,
+so `tb` quotes it for the shell. On Windows, where cmd.exe and PowerShell share no quoting for
+such values, the line carries them base64-encoded as `--message-id-b64` (and `--profile-b64`).
+When you type an ID yourself, put it in single quotes, or in double quotes in cmd.exe.
+
+With `--body`, a message with no body to include carries a `body_missing` field that says why:
+the mail file holds only its headers, it has no plain-text or HTML part, or the search index
+still lists a message that `tb` did not find in the folder it records. In the last case `tb read`
+looks through the other folders too. If none holds the message, it prints the headers from the
+index, says that no body is stored, and prints the index's lower-cased search text under a label
+of its own. That text helps you see what the message said, but it is not the stored message.
+A rebuild that prunes (`tb mail fetch --prune`, or `tb search --full-rescan`) removes such index
+entries, so save anything you need from them first.
 
 Results also carry their scope: the profile, account, folders searched and the age of the cache.
 An empty result therefore tells you where `tb` looked, so "no matches" is never confused with
@@ -66,13 +81,32 @@ An empty result therefore tells you where `tb` looked, so "no matches" is never 
 | `--today` | Shorthand for `--since today` |
 | `--from` | Only messages whose From contains this text |
 | `--important` | Rank by importance instead of relevance |
-| `--thread` | Expand the top hit into its whole conversation, oldest first |
+| `--thread` | Expand the top hit into its whole conversation, oldest first (see below) |
 | `--body` | Include message bodies, so no follow-up read is needed |
 | `--body-chars` | Maximum body characters per message (default 4000) |
 | `--attachments` | List each message's attachments |
 | `--include-noise` | Do not rank Trash and Junk copies lower |
 | `--no-refresh` | Do not launch the mail client to sync. Mail already on disk is still indexed before the search, so a message the client has stored is never missed |
 | `--json`, `--text` | Force JSON or human output |
+
+### What `--thread` counts as a conversation
+
+`tb q --thread` collects the messages that share the top hit's subject and
+then asks their reply headers (`In-Reply-To`, `References`) which of them belong
+together. Only those are returned as the thread. A shared subject proves
+nothing by itself, because automated mail repeats it across unrelated matters.
+
+- The others are listed under `same_subject`, not as results. A reply from a
+  client that writes no reply headers lands there too, so read that list before
+  concluding that nobody answered.
+- When nothing is linked to the top hit, the results stay the ordinary search
+  matches and a note says they are not one conversation.
+- A reply whose subject was changed is not looked for.
+- A thread longer than `--limit` keeps the message that matched and the newest
+  others, and a note says how many were left out. `same_subject` is capped by
+  `--limit` too.
+- An index built before tb stored reply headers lists real replies under
+  `same_subject`. `tb mail fetch --full` reads the headers again.
 
 ### What an empty result means
 
@@ -92,6 +126,12 @@ or not on evidence rather than on hope. JSON output carries:
   `unreadable_bytes` for each. No search can find those messages, so coverage is
   not `verified` while any are listed. See
   [Troubleshooting](troubleshooting.md#tb-says-messages-could-not-be-read).
+- `coverage.folders_without_bodies`: folders in scope listing messages whose
+  bodies are not all on disk, with `messages`, `problem` (`no_bodies` or
+  `not_kept_offline`) and `marked_for_offline_use` for each. Those messages
+  were not searched, so coverage is not `verified` while any are listed, and
+  `coverage.next` is the command that reports and fetches them. See
+  [Troubleshooting](troubleshooting.md#tb-says-folders-list-messages-without-bodies).
 - `outside_window`: when a date-bounded search has no hit inside the window,
   the nearest matches outside it. They are context, never results, and never
   counted.
@@ -182,11 +222,16 @@ search on the original service address missed it, and the sequence that found it
 
 `tb read` (or `tb mail show`) prints full messages. Reading by Message-ID is the most reliable
 way once a listing has given you one. Otherwise you can match a substring of the subject, sender
-or body within a folder, and `--thread` shows the rest of the conversation after the first match.
+or body within a folder, and `--thread` shows the whole conversation of the first match.
+
+A conversation here is every message with the same subject (ignoring `Re:` and `Fwd:`) in the
+folders being read, printed oldest first. Up to 50 are printed; `--limit` changes that and
+`--limit 0` prints all. A cut conversation keeps the message that matched and the newest others,
+and the first line says how many were left out.
 
 ```bash
 tb mail show --profile default --folder INBOX --query "security review" --limit 1
-tb mail show --profile default --folder INBOX --query "security review" --limit 1 --thread
+tb mail show --profile default --folder INBOX --query "security review" --thread
 tb read --message-id '<message-id-from-list>'
 ```
 
@@ -202,7 +247,7 @@ tb mail profiles
 tb mail fetch --profile default --sync
 tb search "invoice" --profile default --limit 20
 tb search "support@company.example" --profile default --since 2026-01-01 --limit 20
-tb mail show --profile default --folder INBOX --query "invoice" --limit 1 --thread
+tb mail show --profile default --folder INBOX --query "invoice" --thread
 ```
 
 To see the folders in a profile:
@@ -257,6 +302,13 @@ If the cache for a profile is empty, `tb find` does not make you wait while it i
 profile. It scans the mailbox files directly, returns the hits, and leaves filling the cache as
 a separate step you choose to run. That gets you an answer now. Run `tb mail fetch` or
 `tb mail search --refresh` when you want repeated searches to stay fast.
+
+`tb q` answers the same way when the index is empty or searching it fails, with the same filters
+and ranking. The file scan cannot see encoded headers or bodies, so the result is marked
+`unverified`: an empty answer from it does not show that the mail is not there.
+
+A message without a readable date cannot be placed in a `--since`/`--till` window. When one
+appears among the results, the result says so.
 
 ## See also
 
