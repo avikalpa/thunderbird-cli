@@ -40,7 +40,8 @@ var errCoverageUnverified = errors.New("no match, and the search could not verif
 type coverageJSON struct {
 	// State is "verified" only when every folder in scope was indexed up to its
 	// current on-disk contents with nothing unreadable in it, no folder lists
-	// messages whose bodies are not on disk, AND the local
+	// messages whose bodies are not on disk, every junk folder is checked for new
+	// mail, AND the local
 	// mail store is known to be kept in step with the server (a running mail
 	// client, or a sync that worked).
 	State string `json:"state"`
@@ -59,6 +60,9 @@ type coverageJSON struct {
 	// command that reports and fetches them.
 	HeadersOnly []headersOnlyFolder `json:"folders_without_bodies,omitempty"`
 	Next        string              `json:"next,omitempty"`
+	// JunkNotChecked lists the junk folders in scope whose new mail does not
+	// reach this computer.
+	JunkNotChecked []junkGap `json:"junk_folders_not_checked,omitempty"`
 	// Ingest says what this call did to the index before searching.
 	Ingest string `json:"ingest"`
 	// ServerSync says whether the local mail store is known to match the

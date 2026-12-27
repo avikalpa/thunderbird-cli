@@ -354,6 +354,13 @@ func (a *App) localWaitRound(ctx context.Context, profile Profile, acctScope acc
 			bodiless[g.Folder] = g
 		}
 	}
+	// A junk folder the client no longer checks gets no new mail to search.
+	unchecked := map[string]junkGap{}
+	for _, j := range scan.notCheckedJunk() {
+		if _, dup := bodiless[j.Folder]; !dup && !j.Accepted && strings.Contains(strings.ToLower(j.Folder), strings.ToLower(opts.Folder)) {
+			unchecked[j.Folder] = j
+		}
+	}
 	names := make([]string, 0, len(inScope)+len(bodiless))
 	listed := map[string]bool{}
 	for _, b := range inScope {
@@ -365,7 +372,15 @@ func (a *App) localWaitRound(ctx context.Context, profile Profile, acctScope acc
 			names = append(names, g.Folder)
 		}
 	}
+	for _, j := range scan.Junk {
+		if _, ok := unchecked[j.Folder]; ok && !listed[j.Folder] {
+			names = append(names, j.Folder)
+		}
+	}
 	r.folders(names)
+	for name, j := range unchecked {
+		r.folderFailed(name, fmt.Errorf("%s; run `tb mail offline`", j))
+	}
 	for name, g := range bodiless {
 		r.folderFailed(name, fmt.Errorf("%s; run `tb mail offline`", g))
 	}
@@ -376,7 +391,7 @@ func (a *App) localWaitRound(ctx context.Context, profile Profile, acctScope acc
 		stored := after[key]
 		fi, err := os.Stat(b.Path)
 		switch damage := fingerprintDamage(stored); {
-		case bodiless[b.Name].Folder != "":
+		case bodiless[b.Name].Folder != "" || unchecked[b.Name].Folder != "":
 			// Already reported; it must not count as searched.
 		case err != nil:
 			r.folderFailed(b.Name, err)

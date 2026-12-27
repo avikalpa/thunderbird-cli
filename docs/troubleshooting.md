@@ -163,7 +163,8 @@ left this way, and so are the folders of a newly added account. `tb` reports two
 While such a folder is in scope, `tb q` does not report `verified` coverage, so an empty
 answer exits 3. `tb mail offline` lists them, together with empty folders that would get
 headers only and folders it leaves alone because they hold mail that is only on this computer.
-It changes nothing.
+It changes nothing. When a client is listening on the Marionette port it also asks it which
+folders it lists ([index files with no mail](#index-files-with-no-mail)).
 
 To fix them, the client has to mark the folders and download them. `tb` asks it to through
 Marionette, the client's remote-control port, which is open only when the client is started
@@ -177,7 +178,7 @@ for it:
    While they are set, any program on the computer can drive the client.
 
 `--apply` marks every IMAP folder of the accounts in scope, empty ones included, so mail that
-arrives later comes with its body. Run it again after adding an account or a server folder.
+arrives later comes with its body, and sets junk folders to be checked for new mail. Run it again after adding an account or a server folder.
 It refuses a client that has another profile open.
 
 Counts and folder flags are what the client last saved, which can be a little behind what its
@@ -187,6 +188,41 @@ tell how many bodies are still to come.
 If a folder should stay as it is, name it, exactly as the warning prints it, in
 `TB_ACCEPT_HEADERS_ONLY` (comma-separated for several). An empty answer then reports
 `coverage.state` as `partial` and exits 0. The folder stays listed in the result.
+
+## `tb` says junk folders are not checked for new mail
+
+```
+WARNING: 1 junk folder(s) are not checked for new mail, so recent mail there may be
+missing: ImapMail/imap.example.com/Spam-1 (not checked for new mail, not kept for offline use).
+Next: tb mail offline
+```
+
+A mail client's "check all folders for new messages" passes over junk folders. New junk
+reaches this computer only if the folder itself is set to be checked, and with its body only
+if it is also kept for offline use. A folder the client has just recreated has neither, and
+nothing else looks wrong. `tb mail offline` lists junk folders missing either setting, and
+also a junk folder flagged as a saved search with no real folder beside it, which the client
+never fetches into. While a folder is not checked, `tb q` does not report `verified`
+coverage, and `tb wait-code` does not count it as searched in local mode.
+
+`tb mail offline --apply`, run as described above, sets both. It names the flags through the
+client's own constants, and refuses a client whose values differ from the ones `tb` reads off
+the disk. Do not set folder flags from a script by number: the wrong number can turn a folder
+into a saved search, after which the client makes a new, unconfigured folder beside it. `tb`
+does not clear a saved-search flag.
+
+`TB_ACCEPT_HEADERS_ONLY` accepts a junk folder by name, too.
+
+### Index files with no mail
+
+When a client rebuilds a folder list it can leave an index file (`Name.msf`) with no mailbox.
+On disk that looks the same as a folder whose mail was never downloaded, so `tb` reports it as
+one, and says when a neighbour such as `Name-1` holds mail. Only the client knows which of them
+it lists. Start it with Marionette as above and run `tb mail offline`, without `--apply`: it
+asks for the list, changes nothing, and reports the files the client does not list separately
+(`index_files_not_listed_by_client`, with `client_asked` set). `tb` does not delete them.
+Searches do not ask the client, so they go on reporting such a file until it is moved aside or
+accepted by name.
 
 ## `--sync` fails with "cannot sync: no GUI session in this shell"
 

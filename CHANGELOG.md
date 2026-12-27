@@ -6,6 +6,21 @@ This file is the second product surface after the README. It should tell a serio
 
 ## [Unreleased]
 
+- **A junk folder that is no longer checked for new mail is now reported.** The
+  client's "check all folders" passes over junk, so a junk folder without its
+  own setting goes quiet without an error. `tb q` lists such folders in
+  `coverage.junk_folders_not_checked` and does not report `verified`;
+  `tb mail offline` also lists junk folders not kept for offline use, and
+  `--apply` sets both through the client's own named flags. Run against a client
+  started with Marionette, the report asks which folders it lists, so an index
+  file left behind by a rebuilt folder list is told apart from a folder whose
+  mail was never downloaded.
+
+  ```bash
+  tb mail offline
+  tb mail offline --apply
+  ```
+
 - **`tb mail recover` gets back mail from a folder that lost its separator
   lines.** Complete messages with no `From ` line between them were reported as
   unreadable, and the only repair on offer could drop mail the server no longer
